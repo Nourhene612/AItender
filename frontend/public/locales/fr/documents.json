@@ -1,0 +1,41 @@
+{
+  "documents": {
+    "title": "Documents",
+    "tenders": "Appels d'offres",
+    "search_placeholder": "Rechercher des documents...",
+    "no_documents_found": "Aucun document trouvé",
+    "try_modifying_filters": "Essayez de modifier vos filtres",
+    "columns": {
+      "name": "Nom",
+      "status": "Statut",
+      "date": "Date",
+      "deadline": "Délai",
+      "budget": "Budget",
+      "actions": "Actions"
+    },
+    "tabs": {
+      "all": "Tous",
+      "completed": "Complétés",
+      "processing": "En cours",
+      "indexed": "Indexés",
+      "uploaded": "Importés"
+    }
+  },
+  "statuses": {
+    "uploaded": "Uploadé",
+    "imported": "Importé",
+    "processing": "En cours",
+    "indexed": "Indexé",
+    "in_progress": "En cours",
+    "completed": "Complété",
+    "error": "Erreur"
+  },
+  "actions": {
+    "view": "Afficher",
+    "download": "Télécharger",
+    "delete": "Supprimer",
+    "share": "Partager",
+    "export": "Exporter",
+    "preview": "Aperçu"
+  }
+}

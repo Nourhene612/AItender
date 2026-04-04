@@ -1,0 +1,38 @@
+{
+  "dashboard": {
+    "title": "Tableau de bord",
+    "welcome": "Bienvenue",
+    "subtitle": "Aperçu de vos appels d'offres"
+  },
+  "statistics": {
+    "total_documents": "Appels d'offres totaux",
+    "completed_tenders": "Appels d'offres complétés",
+    "compliance_score": "Score de conformité",
+    "recent_documents": "Documents récents",
+    "recent_documents_desc": "Vos documents les plus récents",
+    "processing_documents": "Documents en cours",
+    "avg_compliance": "Conformité moyenne",
+    "next_deadline": "Prochaine échéance",
+    "import_tender": "Importer un appel d'offres",
+    "empty_documents": "Aucun document",
+    "start_importing": "Commencez à importer des appels d'offres"
+  },
+  "table": {
+    "name": "Nom",
+    "status": "Statut",
+    "score": "Score",
+    "budget": "Budget",
+    "created": "Créé",
+    "view_all": "Voir tout"
+  },
+  "actions": {
+    "import": "Importer",
+    "view": "Afficher",
+    "refresh": "Actualiser",
+    "upload": "Télécharger",
+    "retry": "Réessayer"
+  },
+  "messages": {
+    "load_error": "Impossible de charger le tableau de bord."
+  }
+}

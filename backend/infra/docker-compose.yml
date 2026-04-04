@@ -1,0 +1,129 @@
+services:
+
+  tenderai-postgres:
+    image: pgvector/pgvector:pg15
+    container_name: tenderai-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: admin
+      POSTGRES_DB: tenderaidb
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - tenderai_net
+
+  redis:
+    image: redis:7
+    container_name: tenderai-redis
+    ports:
+      - "6379:6379"
+    networks:
+      - tenderai_net
+
+  minio:
+    image: quay.io/minio/minio:latest
+    container_name: tenderai-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio123
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+    networks:
+      - tenderai_net
+
+  tenderai-vault:
+    image: hashicorp/vault:1.15
+    container_name: tenderai-vault
+    command: server -dev -dev-root-token-id=dev-root-token -dev-listen-address=0.0.0.0:8200
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: dev-root-token
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    ports:
+      - "8200:8200"
+    cap_add:
+      - IPC_LOCK
+    networks:
+      - tenderai_net
+
+  api-gateway:
+    build: ../services/api-gateway
+    container_name: tenderai-api
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql+psycopg://postgres:admin@tenderai-postgres:5432/tenderaidb
+      REDIS_URL: redis://redis:6379/0
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio123
+      MINIO_BUCKET_NAME: tenderai-documents
+      MINIO_SECURE: "false"
+      ED25519_KEY_PATH: /app/keys
+      ACCESS_TOKEN_EXPIRE_MINUTES: "15"
+      REFRESH_TOKEN_EXPIRE_DAYS: "7"
+      SECRET_ENCRYPTION_KEY: "eGP7egiYq4rCbURuEGoptS7T0vVhTWAuPG2BeZjst1k="
+      VAULT_ADDR: http://tenderai-vault:8200
+      VAULT_TOKEN: dev-root-token
+      VAULT_NAMESPACE: ""
+      VAULT_KMS_KEY_NAME: api-gateway-ed25519
+      VAULT_SECRETS_PATH: secret/data/tenderai
+      VAULT_SKIP_VERIFY: "true"
+      VAULT_KEY_ROTATION_INTERVAL_DAYS: "30"
+      USE_VAULT: "false"
+      PYTHONPATH: /app
+    depends_on:
+      tenderai-postgres:
+        condition: service_healthy
+      tenderai-vault:
+        condition: service_started
+      redis:
+        condition: service_started
+      minio:
+        condition: service_started
+    volumes:
+      - ../services/api-gateway:/app
+      - api_keys:/app/keys
+    command: sh -c "poetry run alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir app"
+    networks:
+      - tenderai_net
+
+  scheduler:
+    build: ../services/scheduler
+    container_name: tenderai-scheduler
+    environment:
+      DATABASE_URL: postgresql+psycopg://postgres:admin@tenderai-postgres:5432/tenderaidb
+      REDIS_URL: redis://redis:6379/0
+      API_GATEWAY_URL: http://tenderai-api:8000
+      SECRET_ENCRYPTION_KEY: "eGP7egiYq4rCbURuEGoptS7T0vVhTWAuPG2BeZjst1k="
+    depends_on:
+      tenderai-postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      api-gateway:
+        condition: service_started
+    volumes:
+      - ../services/scheduler:/app
+    command: python main.py
+    networks:
+      - tenderai_net
+
+volumes:
+  pgdata:
+  miniodata:
+  api_keys:
+
+networks:
+  tenderai_net:
+    driver: bridge

@@ -1,0 +1,55 @@
+{
+  "validation": {
+    "required_field": "Ce champ est requis",
+    "invalid_email": "Veuillez entrer une adresse email valide",
+    "password_too_short": "Le mot de passe doit contenir au moins 8 caractères",
+    "password_mismatch": "Les mots de passe ne correspondent pas",
+    "empty_name": "Le nom ne peut pas être vide",
+    "invalid_input": "Entrée invalide",
+    "field_required": "Ce champ est obligatoire",
+    "all_fields_required": "Veuillez remplir tous les champs"
+  },
+  "auth": {
+    "invalid_credentials": "Email ou mot de passe incorrect",
+    "account_not_found": "Ce compte n'existe pas",
+    "account_disabled": "Ce compte a été désactivé",
+    "session_expired": "Votre session a expiré, veuillez vous reconnecter",
+    "unauthorized": "Vous n'êtes pas autorisé à accéder à cette ressource",
+    "forbidden": "Accès refusé",
+    "2fa_required": "Authentification à deux facteurs requise",
+    "invalid_2fa_code": "Code de vérification invalide"
+  },
+  "server": {
+    "internal_error": "Une erreur interne s'est produite",
+    "server_error": "Erreur serveur",
+    "not_found": "Ressource non trouvée",
+    "bad_request": "Mauvaise requête",
+    "network_error": "Erreur de connexion réseau",
+    "timeout": "La requête a expiré, veuillez réessayer"
+  },
+  "operations": {
+    "save_error": "Erreur lors de la sauvegarde",
+    "delete_error": "Erreur lors de la suppression",
+    "update_error": "Erreur lors de la mise à jour",
+    "upload_error": "Erreur lors du téléchargement du fichier",
+    "export_error": "Erreur lors de l'exportation"
+  },
+  "pages": {
+    "unauthorized": {
+      "title": "Authentification requise",
+      "description": "Vous devez être connecté pour accéder à cette page. Veuillez vous authentifier pour continuer.",
+      "button": "Se connecter"
+    },
+    "forbidden": {
+      "title": "Accès refusé",
+      "description": "Vous n'avez pas les permissions nécessaires pour accéder à cette ressource. Si vous pensez que c'est une erreur, veuillez contacter un administrateur.",
+      "button": "Retour au dashboard"
+    },
+    "not_found": {
+      "title": "Page non trouvée",
+      "description": "La page que vous cherchez n'existe pas ou a été supprimée. Vérifiez l'URL ou retournez au dashboard pour continuer.",
+      "button": "Retour au dashboard",
+      "home_link": "Retour à l'accueil"
+    }
+  }
+}

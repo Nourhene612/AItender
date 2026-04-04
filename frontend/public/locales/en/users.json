@@ -1,0 +1,37 @@
+{
+  "users": {
+    "title": "Users",
+    "manage_users": "Manage Users",
+    "search_users": "Search users...",
+    "columns": {
+      "name": "Name",
+      "email": "Email",
+      "role": "Role",
+      "status": "Status",
+      "created_at": "Created At",
+      "actions": "Actions"
+    }
+  },
+  "statuses": {
+    "active": "Active",
+    "inactive": "Inactive",
+    "pending": "Pending",
+    "disabled": "Disabled"
+  },
+  "roles": {
+    "superadmin": "Super Admin",
+    "admin": "Admin",
+    "manager": "Manager",
+    "analyst": "Analyst",
+    "contributor": "Contributor",
+    "viewer": "Viewer"
+  },
+  "actions": {
+    "edit": "Edit",
+    "delete": "Delete",
+    "disable": "Disable",
+    "enable": "Enable",
+    "reset_password": "Reset Password",
+    "change_role": "Change Role"
+  }
+}

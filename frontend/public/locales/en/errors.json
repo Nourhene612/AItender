@@ -1,0 +1,61 @@
+{
+  "validation": {
+    "required_field": "This field is required",
+    "invalid_email": "Please enter a valid email address",
+    "password_too_short": "Password must be at least 8 characters",
+    "password_mismatch": "Passwords do not match",
+    "empty_name": "Name cannot be empty",
+    "invalid_input": "Invalid input",
+    "field_required": "This field is mandatory",
+    "all_fields_required": "Please fill in all fields"
+  },
+  "auth": {
+    "invalid_credentials": "Invalid email or password",
+    "account_not_found": "This account does not exist",
+    "account_disabled": "This account has been disabled",
+    "session_expired": "Your session has expired, please sign in again",
+    "unauthorized": "You are not authorized to access this resource",
+    "forbidden": "Access denied",
+    "2fa_required": "Two-factor authentication required",
+    "invalid_2fa_code": "Invalid verification code"
+  },
+  "server": {
+    "internal_error": "An internal error occurred",
+    "server_error": "Server error",
+    "not_found": "Resource not found",
+    "bad_request": "Bad request",
+    "network_error": "Network connection error",
+    "timeout": "Request timeout, please try again"
+  },
+  "operations": {
+    "save_error": "Error saving data",
+    "delete_error": "Error deleting data",
+    "update_error": "Error updating data",
+    "upload_error": "Error uploading file",
+    "export_error": "Error exporting data"
+  },
+  "general": {
+    "error": "Error",
+    "warning": "Warning",
+    "info": "Information",
+    "success": "Success"
+  },
+  "pages": {
+    "unauthorized": {
+      "title": "Authentication Required",
+      "description": "You must be logged in to access this page. Please authenticate to continue.",
+      "button": "Sign In"
+    },
+    "forbidden": {
+      "title": "Access Forbidden",
+      "description": "You don't have the necessary permissions to access this resource. If you believe this is an error, please contact an administrator.",
+      "button": "Return to Dashboard"
+    },
+    "not_found": {
+      "title": "Page Not Found",
+      "description": "The page you're looking for doesn't exist or has been deleted. Check the URL or return to the dashboard to continue.",
+      "button": "Return to Dashboard",
+      "home_link": "Return to Home"
+    }
+  }
+}

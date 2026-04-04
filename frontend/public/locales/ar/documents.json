@@ -1,0 +1,41 @@
+{
+  "documents": {
+    "title": "المستندات",
+    "tenders": "العطاءات",
+    "search_placeholder": "البحث في المستندات...",
+    "no_documents_found": "لم يتم العثور على مستندات",
+    "try_modifying_filters": "حاول تعديل عوامل التصفية",
+    "columns": {
+      "name": "الاسم",
+      "status": "الحالة",
+      "date": "التاريخ",
+      "deadline": "الموعد النهائي",
+      "budget": "الميزانية",
+      "actions": "الإجراءات"
+    },
+    "tabs": {
+      "all": "الكل",
+      "completed": "مكتملة",
+      "processing": "قيد المعالجة",
+      "indexed": "مفهرسة",
+      "uploaded": "مرفوعة"
+    }
+  },
+  "statuses": {
+    "uploaded": "مستورد",
+    "imported": "مستورد",
+    "processing": "قيد المعالجة",
+    "indexed": "مفهرس",
+    "in_progress": "قيد التنفيذ",
+    "completed": "مكتمل",
+    "error": "خطأ"
+  },
+  "actions": {
+    "view": "عرض",
+    "download": "تنزيل",
+    "delete": "حذف",
+    "share": "مشاركة",
+    "export": "تصدير",
+    "preview": "معاينة"
+  }
+}

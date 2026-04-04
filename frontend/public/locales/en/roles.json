@@ -1,0 +1,16 @@
+{
+  "roles": {
+    "title": "Role Management",
+    "subtitle": "Manage roles and permissions",
+    "loading_error": "Unable to load roles",
+    "columns": {
+      "name": "Role",
+      "type": "Type",
+      "permissions": "Permissions"
+    },
+    "types": {
+      "system": "System",
+      "custom": "Custom"
+    }
+  }
+}

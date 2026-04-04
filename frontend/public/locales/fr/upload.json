@@ -1,0 +1,25 @@
+{
+  "upload": {
+    "title": "Upload de documents",
+    "subtitle": "Téléchargez des appels d'offres pour analyse automatique",
+    "drop_zone": "Déposer les fichiers ici",
+    "or_click": "ou cliquez pour sélectionner",
+    "accepted_formats": "Formats acceptés : PDF, Word",
+    "max_size": "Taille maximale : 50 MB",
+    "uploading": "Téléchargement en cours...",
+    "upload_success": "✅ Fichier téléchargé avec succès",
+    "upload_error_type": "Seuls les fichiers PDF et Word sont acceptés",
+    "upload_error_size": "Le fichier est trop volumineux (max 50MB)",
+    "upload_error_general": "Erreur lors de l'upload"
+  },
+  "fields": {
+    "title": "Titre",
+    "reference": "Référence",
+    "deadline": "Deadline",
+    "budget": "Budget (EUR)"
+  },
+  "buttons": {
+    "upload": "Télécharger",
+    "cancel": "Annuler"
+  }
+}

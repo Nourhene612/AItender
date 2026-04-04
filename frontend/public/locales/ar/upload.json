@@ -1,0 +1,25 @@
+{
+  "upload": {
+    "title": "تحميل المستندات",
+    "subtitle": "قم بتحميل العطاءات للتحليل التلقائي",
+    "drop_zone": "أسقط الملفات هنا",
+    "or_click": "أو انقر للتحديد",
+    "accepted_formats": "الصيغ المقبولة: PDF، Word",
+    "max_size": "الحد الأقصى للحجم: 50 ميجابايت",
+    "uploading": "جاري التحميل...",
+    "upload_success": "✅ تم تحميل الملف بنجاح",
+    "upload_error_type": "يتم قبول ملفات PDF و Word فقط",
+    "upload_error_size": "الملف كبير جداً (الحد الأقصى 50 ميجابايت)",
+    "upload_error_general": "خطأ أثناء التحميل"
+  },
+  "fields": {
+    "title": "العنوان",
+    "reference": "المرجع",
+    "deadline": "الموعد النهائي",
+    "budget": "الميزانية (EUR)"
+  },
+  "buttons": {
+    "upload": "تحميل",
+    "cancel": "إلغاء"
+  }
+}

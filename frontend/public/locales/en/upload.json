@@ -1,0 +1,25 @@
+{
+  "upload": {
+    "title": "Upload Documents",
+    "subtitle": "Upload tenders for automatic analysis",
+    "drop_zone": "Drop files here",
+    "or_click": "or click to select",
+    "accepted_formats": "Accepted formats: PDF, Word",
+    "max_size": "Maximum size: 50 MB",
+    "uploading": "Uploading...",
+    "upload_success": "✅ File uploaded successfully",
+    "upload_error_type": "Only PDF and Word files are accepted",
+    "upload_error_size": "File is too large (max 50MB)",
+    "upload_error_general": "Error during upload"
+  },
+  "fields": {
+    "title": "Title",
+    "reference": "Reference",
+    "deadline": "Deadline",
+    "budget": "Budget (EUR)"
+  },
+  "buttons": {
+    "upload": "Upload",
+    "cancel": "Cancel"
+  }
+}

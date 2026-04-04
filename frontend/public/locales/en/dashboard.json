@@ -1,0 +1,38 @@
+{
+  "dashboard": {
+    "title": "Dashboard",
+    "welcome": "Welcome",
+    "subtitle": "Overview of your tenders"
+  },
+  "statistics": {
+    "total_documents": "Total Tenders",
+    "completed_tenders": "Completed Tenders",
+    "compliance_score": "Compliance Score",
+    "recent_documents": "Recent Documents",
+    "recent_documents_desc": "Your most recent documents",
+    "processing_documents": "Processing Documents",
+    "avg_compliance": "Average Compliance",
+    "next_deadline": "Next Deadline",
+    "import_tender": "Import Tender",
+    "empty_documents": "No Documents",
+    "start_importing": "Start importing tenders"
+  },
+  "table": {
+    "name": "Name",
+    "status": "Status",
+    "score": "Score",
+    "budget": "Budget",
+    "created": "Created",
+    "view_all": "View All"
+  },
+  "actions": {
+    "import": "Import",
+    "view": "View",
+    "refresh": "Refresh",
+    "upload": "Upload",
+    "retry": "Retry"
+  },
+  "messages": {
+    "load_error": "Unable to load dashboard."
+  }
+}

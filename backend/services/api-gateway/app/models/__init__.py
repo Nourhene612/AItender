@@ -1,0 +1,102 @@
+# ==============================================================================
+# MODELS - Imports centraux des modèles SQLAlchemy
+# ==============================================================================
+#
+# 🎯 OBJECTIF :
+# Point d'entrée unique pour importer tous les modèles
+# Permet : from app.models import User, Tenant, Document, etc.
+#
+# 📦 ORGANISATION :
+# - Base classes : Base, BaseModel, TenantModel, Mixins
+# - Enums : Types énumérés pour validation
+# - Models : Tous les modèles métier
+#
+# ⚠️ NETTOYÉ pour MVP multi-tenant (sans IA/ML/RAG)
+
+from .base import Base, BaseModel, TenantModel, TimestampMixin, TenantMixin
+from .enums import (
+    SubscriptionPlan,
+    DocumentStatus,
+    LoginFailureReason,
+    AuditAction,
+    AuditResourceType,
+    AuditStatus
+)
+from .tenant import Tenant
+from .role import Role
+from .user import User
+
+from .document import Document
+from .auth_session import AuthSession
+from .login_attempt import LoginAttempt
+from .audit_log import AuditLog
+from .user_totp import UserTOTP
+from .api_key_model import APIKey
+
+
+__all__ = [
+    # ==========================================================================
+    # 🏗️ BASE CLASSES - Classes de base pour tous les modèles
+    # ==========================================================================
+    "Base",              # Classe parent SQLAlchemy (tous les modèles en héritent)
+    "BaseModel",         # Modèle avec timestamps (sans multi-tenant)
+    "TenantModel",       # Modèle avec timestamps + tenant_id (multi-tenant)
+    "TimestampMixin",    # Mixin pour created_at, updated_at
+    "TenantMixin",       # Mixin pour tenant_id (isolation multi-tenant)
+    
+    # ==========================================================================
+    # 📊 ENUMS - Types énumérés pour validation
+    # ==========================================================================
+    "SubscriptionPlan",      # Plans : free, starter, professional, enterprise
+    "DocumentStatus",        # Statuts documents : uploaded, processing, ready, error
+    "LoginFailureReason",    # Raisons d'échec login : invalid_credentials, account_disabled, etc.
+    "AuditAction",           # Actions auditées : create, read, update, delete, login, etc.
+    "AuditResourceType",     # Types de ressources : user, document, tenant, etc.
+    "AuditStatus",           # Statuts audit : success, failure, warning
+    
+    # ==========================================================================
+    # 🏢 CORE MODELS - Modèles essentiels multi-tenant
+    # ==========================================================================
+    "Tenant",            # 🏢 Organisation/Client (racine de l'isolation)
+    "Role",              # 🎭 Rôles RBAC (permissions)
+    "User",              # 👤 Utilisateurs du système
+    
+    # ==========================================================================
+    # 📄 DOCUMENT MANAGEMENT - Gestion documentaire
+    # ==========================================================================
+    "Document",          # 📄 Documents uploadés (appels d'offres, etc.)
+    
+    # ==========================================================================
+    # 🔐 AUTHENTICATION & SECURITY - Auth et sécurité
+    # ==========================================================================
+    "AuthSession",       # 🔑 Sessions d'authentification actives (JWT)
+    "LoginAttempt",      # 🚨 Tentatives de connexion (succès/échecs)
+    "AuditLog",          # 📝 Logs d'audit (traçabilité complète)
+    "APIKey",            # 🔑 Clés API pour authentification service-to-service
+]
+
+
+# ==============================================================================
+# 📚 GUIDE D'UTILISATION
+# ==============================================================================
+#
+# 🔹 Import simple :
+#    from app.models import User, Tenant, Document
+#
+# 🔹 Import de la Base (pour créer les tables) :
+#    from app.models import Base
+#    Base.metadata.create_all(bind=engine)
+#
+# 🔹 Import d'enums :
+#    from app.models import SubscriptionPlan, AuditAction
+#    if tenant.subscription_plan == SubscriptionPlan.ENTERPRISE:
+#        # ...
+#
+# 🔹 Créer un nouveau modèle multi-tenant :
+#    from app.models import TenantModel
+#    
+#    class MyNewModel(TenantModel):
+#        __tablename__ = "my_table"
+#        # ... colonnes
+#
+# ==============================================================================

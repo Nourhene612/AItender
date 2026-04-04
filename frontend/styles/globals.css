@@ -1,0 +1,122 @@
+/* stylelint-disable at-rule-no-unknown */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+/* stylelint-enable at-rule-no-unknown */
+
+:root {
+  /* Navy palette */
+  --navy: #13203A;
+  --navy-light: #1C2E4A;
+  --navy-muted: #2A3F5E;
+
+  /* Amber/gold palette */
+  --amber: #C4862A;
+  --amber-light: #E6A94A;
+  --amber-soft: #FAF0DC;
+  --amber-subtle: #FDF6EC;
+
+  /* Neutral palette */
+  --cream: #F8F6F1;
+  --cream-dark: #F0EDE5;
+
+  /* Text colors */
+  --text-primary: #1A1F2E;
+  --text-secondary: #5C6478;
+  --text-muted: #8E97AC;
+
+  /* Borders */
+  --border: #E8E3D8;
+  --border-strong: #D4CEBC;
+
+  /* Semantic colors */
+  --success: #1E7C5A;
+  --success-bg: #E8F5EF;
+  --info: #2D52A8;
+  --info-bg: #E8EEF8;
+  --warning: #C4862A;
+  --warning-bg: #FAF0DC;
+  --danger: #B83232;
+  --danger-bg: #FBEAEA;
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html, body, #__next {
+  height: 100%;
+}
+
+body {
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  background-color: var(--cream);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Scrollbar styling */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(196, 134, 42, 0.3);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(196, 134, 42, 0.5);
+}
+
+/* Animations */
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* stylelint-disable-next-line at-rule-no-unknown */
+@layer components {
+  .container-main {
+    @apply flex min-h-screen;
+    background-color: var(--cream);
+  }
+
+  .section-header {
+    @apply mb-6;
+  }
+
+  .section-title {
+    @apply text-2xl font-bold;
+    color: var(--text-primary);
+    font-family: 'Sora', sans-serif;
+  }
+
+  .section-description {
+    @apply text-sm mt-1;
+    color: var(--text-muted);
+  }
+}
