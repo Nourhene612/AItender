@@ -11,7 +11,7 @@ from sqlalchemy import Column, String, DateTime, ForeignKey, BigInteger, Text, f
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from .base import Base
-from .enums import AuditAction, AuditResourceType, AuditStatus
+from .enums import AuditStatus
 
 
 class AuditLog(Base):

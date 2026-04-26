@@ -14,7 +14,6 @@
 import secrets
 from typing import Tuple, Optional
 from datetime import datetime, timezone
-from uuid import UUID
 from sqlalchemy.orm import Session
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import VerifyMismatchError

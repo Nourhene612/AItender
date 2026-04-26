@@ -505,12 +505,12 @@ class JWTHandler:
         - exp    : date d'expiration (Unix timestamp)
         - iat    : date d'émission
         - jti    : identifiant unique du token (pour la révocation)
-        - type   : "access" ou "refresh"
+        - type   : "access", "refresh", "partial", ou "email_verification"
 
         Args:
             data         : Claims personnalisés (ex: {"sub": "user_id"})
             expires_delta: Durée de validité personnalisée
-            token_type   : "access" (courte durée) ou "refresh" (longue durée)
+            token_type   : "access" (15min), "refresh" (7j), "partial" (2FA), "email_verification" (24h)
 
         Returns:
             Token JWT signé en format string
@@ -519,21 +519,21 @@ class JWTHandler:
             ValueError   : Si token_type est invalide
             RuntimeError : Si la signature échoue
         """
-        if token_type not in ("access", "refresh", "partial"):
-            raise ValueError(f"token_type invalide : '{token_type}'. Valeurs acceptées : 'access', 'refresh', 'partial'")
+        if token_type not in ("access", "refresh", "partial", "email_verification"):
+            raise ValueError(f"token_type invalide : '{token_type}'. Valeurs acceptées : 'access', 'refresh', 'partial', 'email_verification'")
 
         # Copie des données sans 'type' pour éviter les conflits avec notre claim
         payload = {k: v for k, v in data.items() if k != "type"}
 
         now = datetime.now(timezone.utc)
 
-        # Durées par défaut : 30 min pour access, 7 jours pour refresh
+        # Durées par défaut : 15 min pour access, 30 jours pour refresh
         if expires_delta:
             expiry = now + expires_delta
         elif token_type == "access":
-            expiry = now + timedelta(minutes=30)
+            expiry = now + timedelta(minutes=15)
         else:
-            expiry = now + timedelta(days=7)
+            expiry = now + timedelta(days=30)
 
         # Ajout des claims standards
         payload.update({
@@ -544,8 +544,17 @@ class JWTHandler:
         })
 
         try:
-            return jwt.encode(payload, self.signing_key, algorithm=self.algorithm.value)
+            logger.info(f"[KEY DEBUG] Creating {token_type} token with algorithm={self.algorithm.value}")
+            token = jwt.encode(payload, self.signing_key, algorithm=self.algorithm.value)
+            
+            # ✅ FIX: Ensure token is always returned as string (PyJWT v2 returns str, but be defensive)
+            if isinstance(token, bytes):
+                token = token.decode('utf-8')
+            
+            logger.info(f"[KEY DEBUG] Token created successfully (type: {type(token).__name__})")
+            return token
         except Exception as e:
+            logger.error(f"[KEY DEBUG] Token creation failed: {e}")
             raise RuntimeError(f"Échec de création du JWT : {e}")
 
     def verify_token(self, token: str) -> Dict[str, Any]:
@@ -559,7 +568,7 @@ class JWTHandler:
         4. Si les trois échouent → lève JWTError
 
         Args:
-            token : Chaîne JWT à vérifier
+            token : Chaîne JWT à vérifier (accepte str ou bytes)
 
         Returns:
             Payload décodé (dict)
@@ -567,23 +576,32 @@ class JWTHandler:
         Raises:
             JWTError : Si le token est invalide, expiré ou tampered
         """
+        # ✅ FIX: Normaliser le token en string (PyJWT accepte str et bytes)
+        if isinstance(token, bytes):
+            token = token.decode('utf-8')
+        
         try:
             # Tentative 1 : clé courante
-            return jwt.decode(token, self.verification_key, algorithms=[self.algorithm.value], options={"verify_exp": True})
+            logger.info(f"[KEY DEBUG] Attempting verification with CURRENT key (algorithm={self.algorithm.value})")
+            result = jwt.decode(token, self.verification_key, algorithms=[self.algorithm.value], options={"verify_exp": True})
+            logger.info(f"[KEY DEBUG] ✅ Token verified with CURRENT key")
+            return result
         except JWTError as e:
+            logger.warning(f"[KEY DEBUG] Current key verification failed: {str(e)[:100]}")
             # Tentative 2 : clé précédente depuis disque
             if self.verification_key_previous:
                 try:
-                    logger.warning("🔑 Clé courante refusée. Tentative avec clé précédente (rotation en cours)...")
+                    logger.warning("[KEY DEBUG] Attempting verification with PREVIOUS key from disk...")
                     payload = jwt.decode(
                         token,
                         self.verification_key_previous,
                         algorithms=[self.algorithm.value],
                         options={"verify_exp": True}
                     )
-                    logger.warning("✅ Token validé avec clé précédente (rotation récente)")
+                    logger.warning("[KEY DEBUG] ✅ Token verified with PREVIOUS key from disk")
                     return payload
-                except JWTError:
+                except JWTError as disk_err:
+                    logger.warning(f"[KEY DEBUG] Previous key (disk) verification failed: {str(disk_err)[:100]}")
                     pass  # Clé de disque a échoué aussi → essayer Vault
             
             # Tentative 3 : clés précédentes depuis le backend (Vault ou .env)
@@ -597,21 +615,23 @@ class JWTHandler:
                         prev_public_pem = previous_keys["public_key"]
                         prev_public_key = load_pem_public_key(prev_public_pem.encode())
                         
-                        logger.warning("🔑 Essai avec clé précédente depuis le backend (Vault/Env)...")
+                        logger.warning("[KEY DEBUG] Attempting verification with PREVIOUS key from backend (Vault/Env)...")
                         payload = jwt.decode(
                             token,
                             prev_public_key,
                             algorithms=[self.algorithm.value],
                             options={"verify_exp": True}
                         )
-                        logger.warning("✅ Token validé avec clé archivée du backend")
+                        logger.warning("[KEY DEBUG] ✅ Token verified with PREVIOUS key from backend")
                         return payload
-                    except (JWTError, Exception):
+                    except (JWTError, Exception) as backend_verify_err:
+                        logger.warning(f"[KEY DEBUG] Backend previous key verification failed: {str(backend_verify_err)[:100]}")
                         pass  # Clé backend a échoué aussi
             except Exception as backend_err:
-                logger.debug(f"ℹ️  Impossible de charger les clés précédentes depuis le backend : {backend_err}")
+                logger.debug(f"[KEY DEBUG] Could not load previous keys from backend: {backend_err}")
 
             # Toutes les tentatives ont échoué → lever l'erreur
+            logger.error(f"[KEY DEBUG] ALL VERIFICATION ATTEMPTS FAILED: {str(e)[:100]}")
             raise JWTError(f"Vérification JWT échouée : {e}")
 
     def algorithm_value(self) -> str:
@@ -705,6 +725,29 @@ def create_refresh_token(
         JWT signé
     """
     return get_jwt_handler().create_token(data, expires_delta, token_type="refresh")
+
+
+def create_partial_token(
+    data: Dict[str, Any],
+    expires_delta: Optional[timedelta] = None,
+) -> str:
+    """
+    Crée un token partiel pour l'authentification 2FA (courte durée — 5 min par défaut).
+
+    Ce token est retourné au client quand 2FA est activée.
+    Le client l'utilise pour appeler /api/v1/auth/2fa/login avec le code TOTP.
+    Durée courte (5 min) réduit la fenêtre d'attaque si le token est intercepté.
+
+    Args:
+        data         : Claims (sub, tenant_id, email)
+        expires_delta: Durée personnalisée (défaut: 5 min)
+
+    Returns:
+        JWT signé (type="partial")
+    """
+    if expires_delta is None:
+        expires_delta = timedelta(minutes=5)
+    return get_jwt_handler().create_token(data, expires_delta, token_type="partial")
 
 
 def verify_jwt_token(token: str) -> Dict[str, Any]:

@@ -161,6 +161,15 @@ def upgrade() -> None:
     
     # Step 7: Grant permissions to tenderai_app user
     print("\n[7/9] Granting permissions to tenderai_app user...")
+    op.execute("""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'tenderai_app') THEN
+                CREATE ROLE tenderai_app;
+            END IF;
+        END
+        $$;
+    """)
     op.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON company_asset TO tenderai_app")
     print("   Permissions granted: SELECT, INSERT, UPDATE, DELETE")
     

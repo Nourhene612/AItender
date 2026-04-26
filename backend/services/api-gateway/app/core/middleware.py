@@ -27,8 +27,8 @@
 import logging
 import base64
 import json
+import os
 from typing import Callable, Optional
-from datetime import datetime
 from uuid import UUID
 
 from fastapi import Request, Depends
@@ -40,6 +40,35 @@ from ..models import AuthSession
 from ..database import get_db as _get_db, set_tenant_context
 
 logger = logging.getLogger(__name__)
+
+IS_PRODUCTION = os.getenv("APP_ENV") == "production"
+
+
+# ==============================================================================
+# 🔐 SECURITY HEADERS MIDDLEWARE
+# ==============================================================================
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """
+    Middleware FastAPI — ajoute les en-têtes HTTP de sécurité défensifs
+    sur toutes les réponses API.
+    """
+    async def dispatch(self, request: Request, call_next) -> Response:
+        response = await call_next(request)
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Permissions-Policy"] = (
+            "camera=(), microphone=(), geolocation=(), payment=()"
+        )
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; frame-ancestors 'none'"
+        )
+        if IS_PRODUCTION:
+            response.headers["Strict-Transport-Security"] = (
+                "max-age=63072000; includeSubDomains; preload"
+            )
+        return response
 
 
 # ==============================================================================

@@ -21,16 +21,12 @@ import logging
 import redis
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone, timedelta
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any
 from pathlib import Path
 from enum import Enum
 
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.serialization import (
-    load_pem_public_key,
-    load_pem_private_key,
-)
 from dotenv import set_key
 
 logger = logging.getLogger(__name__)

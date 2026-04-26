@@ -193,12 +193,11 @@ def set_tenant_context(db: Session, tenant_id: UUID) -> None:
     """
     # 🔄 Convertir UUID en string pour PostgreSQL
     # PostgreSQL custom settings acceptent seulement des strings
-    tenant_id_str = str(tenant_id)
     
-    # 🔧 SET LOCAL : Définit une variable PostgreSQL pour CETTE TRANSACTION
-    # ⚠️ LOCAL = valide uniquement pour la transaction courante (sécurité)
-    # Après commit() ou rollback(), la variable est effacée automatiquement
-    db.execute(text(f"SET LOCAL app.current_tenant = '{str(tenant_id)}'"))
+    # 🔧 SET SESSION : Définit une variable PostgreSQL pour la SESSION
+    # ⚠️ SESSION = valide jusqu'à la fin de la session (persiste)
+    # Meilleur que SET LOCAL pour une utilisation avec SQLAlchemy
+    db.execute(text(f"SET app.current_tenant = '{str(tenant_id)}'"))
     
     # 💡 PostgreSQL peut maintenant utiliser :
     # current_setting('app.current_tenant') dans les RLS policies

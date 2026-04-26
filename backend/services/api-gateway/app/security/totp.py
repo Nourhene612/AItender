@@ -10,6 +10,32 @@ import base64
 import secrets
 import hashlib
 from typing import Tuple, List
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError, InvalidHash
+
+
+# ============================================================================
+# Backup Code Hasher — Argon2id for security against brute-force attacks
+# ============================================================================
+# PARAMETERS:
+#   time_cost=1:        Lower than passwords (1 vs 2) — backup codes are shorter (9 chars)
+#   memory_cost=32768:  32 MB (sufficient for backup codes, lighter than passwords)
+#   parallelism=1:      Single-threaded (suitable for web context)
+#   hash_len=32:        256-bit output
+#   salt_len=16:        128-bit salt (cryptographically secure)
+# ============================================================================
+_backup_code_hasher = PasswordHasher(
+    time_cost=1,
+    memory_cost=32768,
+    parallelism=1,
+    hash_len=32,
+    salt_len=16
+)
+
+
+def _is_argon2_hash(hash_str: str) -> bool:
+    """Check if hash string is Argon2id format (vs legacy SHA-256)."""
+    return hash_str.startswith("$argon2")
 
 
 def generate_totp_secret() -> str:
@@ -59,12 +85,10 @@ def generate_qr_code(uri: str) -> str:
     
     img = qr.make_image(fill_color="black", back_color="white")
     
-    # Convert to bytes
     img_bytes = BytesIO()
     img.save(img_bytes, format='PNG')
     img_bytes.seek(0)
     
-    # Encode to base64
     img_b64 = base64.b64encode(img_bytes.getvalue()).decode('utf-8')
     
     return f"data:image/png;base64,{img_b64}"
@@ -90,7 +114,7 @@ def verify_totp_code(secret: str, code: str, valid_window: int = 1) -> bool:
         return False
 
 
-def generate_backup_codes(count: int = 8) -> List[str]:
+def generate_backup_codes(count: int = 10) -> List[str]:
     """
     Generate backup codes for account recovery.
     
@@ -102,7 +126,6 @@ def generate_backup_codes(count: int = 8) -> List[str]:
     """
     codes = []
     for _ in range(count):
-        # Generate 8 random characters (uppercase alphanumeric)
         code_part1 = ''.join(secrets.choice('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789') for _ in range(4))
         code_part2 = ''.join(secrets.choice('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789') for _ in range(4))
         codes.append(f"{code_part1}-{code_part2}")
@@ -111,33 +134,78 @@ def generate_backup_codes(count: int = 8) -> List[str]:
 
 def hash_backup_code(code: str) -> str:
     """
-    Hash a backup code using SHA-256.
+    Hash a backup code using Argon2id (secure against brute-force attacks).
+    
+    MIGRATION NOTE:
+    From v2.0+, all NEW backup codes use Argon2id.
+    Existing SHA-256 codes (v1.x) remain valid via dual-format verification in verify_backup_code().
+    Legacy codes will be automatically upgraded to Argon2id when user regenerates.
+    
+    Hash Format:
+    - Argon2id: $argon2id$v=19$m=32768,t=1,p=1$<salt>$<hash>
+    - Complexity: O(n) time, O(32MB) memory per verification → brute-force resistant
     
     Args:
-        code: Backup code to hash
+        code: Backup code in format "XXXX-XXXX" (9 characters)
         
     Returns:
-        str: SHA-256 hex digest
+        str: Argon2id hash string starting with "$argon2id$"
     """
-    return hashlib.sha256(code.encode()).hexdigest()
+    return _backup_code_hasher.hash(code)
 
 
 def verify_backup_code(code: str, hashed_codes: List[str]) -> Tuple[bool, List[str]]:
     """
-    Verify a backup code and remove it from the list if valid.
+    Verify a backup code against stored hashes and remove it from the list if valid.
+    
+    MIGRATION HANDLING (Backward Compatibility v1.x → v2.0+):
+    This function handles TWO hash formats transparently:
+    
+    1. ARGON2ID (v2.0+):
+       - Format: $argon2id$v=19$m=32768,t=1,p=1$<salt>$<hash>
+       - Detection: hash.startswith("$argon2id$")
+       - Verification: Use _backup_code_hasher.verify()
+       - Security: O(32MB memory) per check → brute-force resistant
+    
+    2. SHA-256 (v1.x, legacy):
+       - Format: 64-character hexadecimal string
+       - Detection: Does not start with "$argon2id$"
+       - Verification: Direct hex comparison
+       - Security: Legacy, no salt or cost factor (vulnerable to precomputed tables)
+       - Note: These codes remain functional until user regenerates backup codes
+    
+    Matching Logic:
+    - For each stored hash, determine format and verify accordingly
+    - On successful match, remove hash from list and return remaining codes
+    - All subsequent logins will gradually upgrade legacy codes to Argon2id
+      (user regenerates codes → new codes use Argon2id automatically)
     
     Args:
-        code: Backup code to verify
-        hashed_codes: List of hashed backup codes
+        code: Backup code to verify (format "XXXX-XXXX")
+        hashed_codes: List of stored hashes (mixed v1.x SHA-256 and v2.0+ Argon2id)
         
     Returns:
         tuple[bool, list[str]]: (is_valid, remaining_codes_after_removal)
+        - is_valid: True if code matched any stored hash
+        - remaining_codes: List of hashes with matched code removed (or original if no match)
     """
-    code_hash = hash_backup_code(code)
-    
-    if code_hash in hashed_codes:
-        # Remove the used code
-        remaining = [c for c in hashed_codes if c != code_hash]
-        return True, remaining
+    for stored_hash in hashed_codes:
+        matched = False
+        
+        if _is_argon2_hash(stored_hash):
+            # NEW FORMAT: Argon2id (v2.0+)
+            try:
+                _backup_code_hasher.verify(stored_hash, code)
+                matched = True
+            except (VerifyMismatchError, InvalidHash):
+                matched = False
+        else:
+            # LEGACY FORMAT: SHA-256 (v1.x)
+            legacy_hash = hashlib.sha256(code.encode()).hexdigest()
+            matched = (legacy_hash == stored_hash)
+        
+        if matched:
+            remaining = [h for h in hashed_codes if h != stored_hash]
+            return True, remaining
     
     return False, hashed_codes

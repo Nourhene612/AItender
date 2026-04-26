@@ -8,6 +8,17 @@ explicitly load schemas.py using importlib to re-export its classes.
 import importlib.util
 from pathlib import Path
 
+# Import translation schemas from this package
+from .translation import (
+    TranslationRequest,
+    BulkTranslationRequest,
+    TranslationResponse,
+    BulkTranslationResponse,
+    LanguageInfo,
+    LanguagesResponse,
+    TranslationErrorResponse,
+)
+
 # Load the parent schemas.py module directly by file path
 _schemas_path = Path(__file__).parent.parent / "schemas.py"
 _spec = importlib.util.spec_from_file_location("_schemas_module", _schemas_path)
@@ -31,25 +42,29 @@ DocumentCreate = _schemas_module.DocumentCreate
 DocumentResponse = _schemas_module.DocumentResponse
 DocumentDeleteResponse = _schemas_module.DocumentDeleteResponse
 DocumentStatsResponse = _schemas_module.DocumentStatsResponse
+ComplianceReportResponse = _schemas_module.ComplianceReportResponse
 TokenResponse = _schemas_module.TokenResponse
 AuthSessionResponse = _schemas_module.AuthSessionResponse
 LoginAttemptResponse = _schemas_module.LoginAttemptResponse
 RefreshRequest = _schemas_module.RefreshRequest
+NotificationResponse = _schemas_module.NotificationResponse
+KPIData = _schemas_module.KPIData
+TeamActivityItem = _schemas_module.TeamActivityItem
+StatusDistribution = _schemas_module.StatusDistribution
 AuditLogResponse = _schemas_module.AuditLogResponse
 ErrorResponse = _schemas_module.ErrorResponse
 PaginatedResponse = _schemas_module.PaginatedResponse
 DashboardResponse = _schemas_module.DashboardResponse
-
-# Import translation schemas from this package
-from .translation import (
-    TranslationRequest,
-    BulkTranslationRequest,
-    TranslationResponse,
-    BulkTranslationResponse,
-    LanguageInfo,
-    LanguagesResponse,
-    TranslationErrorResponse,
-)
+RegisterRequest = _schemas_module.RegisterRequest
+RegisterResponse = _schemas_module.RegisterResponse
+AdminDashboardResponse = _schemas_module.AdminDashboardResponse
+UserDashboardResponse = _schemas_module.UserDashboardResponse
+PasswordResetRequest = _schemas_module.PasswordResetRequest
+PasswordResetConfirm = _schemas_module.PasswordResetConfirm
+PasswordResetResponse = _schemas_module.PasswordResetResponse
+UserInvitationRequest = _schemas_module.UserInvitationRequest
+AcceptInvitationRequest = _schemas_module.AcceptInvitationRequest
+AcceptInvitationResponse = _schemas_module.AcceptInvitationResponse
 
 __all__ = [
     # From schemas.py
@@ -58,11 +73,16 @@ __all__ = [
     "UserCreate", "UserLogin", "UserResponse", "UserDetailResponse",
     "UserUpdate", "UserProfileResponse",
     "DocumentCreate", "DocumentResponse", "DocumentDeleteResponse",
-    "DocumentStatsResponse",
+    "DocumentStatsResponse", "ComplianceReportResponse",
     "TokenResponse", "AuthSessionResponse", "LoginAttemptResponse",
     "RefreshRequest",
+    "NotificationResponse",
     "AuditLogResponse",
     "ErrorResponse", "PaginatedResponse", "DashboardResponse",
+    "RegisterRequest", "RegisterResponse",
+    "AdminDashboardResponse", "UserDashboardResponse",
+    "PasswordResetRequest", "PasswordResetConfirm", "PasswordResetResponse",
+    "UserInvitationRequest", "AcceptInvitationRequest", "AcceptInvitationResponse",
     # Translation schemas
     "TranslationRequest",
     "BulkTranslationRequest",

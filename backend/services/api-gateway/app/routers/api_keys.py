@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, Field
 
-from ..database import get_db, set_tenant_context
+from ..database import get_db
 from ..auth import get_current_user
 from ..models import User, APIKey
 from ..security.api_keys import generate_api_key, validate_scopes, API_KEY_SCOPES
@@ -152,7 +152,7 @@ async def create_api_key(
             db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            action="CREATE",
+            action="api_key.created",
             resource_type="api_key",
             resource_id=api_key.id,
             new_value={"name": request.name, "prefix": prefix},
@@ -292,7 +292,7 @@ async def revoke_api_key(
             db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            action="DELETE",
+            action="api_key.revoked",
             resource_type="api_key",
             resource_id=api_key.id,
             old_value={"name": api_key.name, "prefix": api_key.key_prefix},

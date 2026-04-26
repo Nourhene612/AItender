@@ -21,7 +21,7 @@ COPY pyproject.toml ./
 COPY poetry.lock* ./
 
 # Installer les dépendances + le projet
-RUN poetry lock  && poetry install --no-interaction --no-ansi --no-root --only main
+RUN poetry install --no-interaction --no-ansi --no-root --only main
 
 # Copier le reste du code applicatif
 COPY . .

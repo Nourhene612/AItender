@@ -27,7 +27,7 @@
 
 from uuid import uuid4
 from datetime import datetime
-from sqlalchemy import Column, String, DateTime, ForeignKey, Index, func
+from sqlalchemy import Column, String, DateTime, ForeignKey, Index
 from sqlalchemy.dialects.postgresql import UUID, ARRAY
 from sqlalchemy.orm import relationship
 from .base import TenantModel

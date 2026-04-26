@@ -1,40 +1,29 @@
-# ==============================================================================
-# MODEL: USER - 👤 Utilisateurs du système multi-tenant
-# ==============================================================================
-#
-# 🎯 RÔLE :
-# Gère l'authentification et l'identité des utilisateurs
-# Chaque user appartient à UN tenant (isolation multi-tenant stricte)
-#
-# 🔐 SÉCURITÉ CRITIQUE :
-# - Mot de passe TOUJOURS hashé (argon2/bcrypt) - JAMAIS en clair
-# - Soft-delete pour conserver l'historique (audit trail)
-# - Tracking des connexions pour détecter activités suspectes
+
 
 from uuid import uuid4
 from sqlalchemy import Column, String, Boolean, DateTime, ForeignKey, Index
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
-from .base import TenantModel  # ⚠️ TenantModel (car User a un tenant_id)
+from .base import TenantModel  
 
 
-class User(TenantModel):  # 🏗️ Hérite de TenantModel → tenant_id, created_at, updated_at automatiques
+class User(TenantModel):  
     """
     Modèle User - Authentification et Identité
     
-    🔐 SÉCURITÉ CRITIQUE :
+     SÉCURITÉ CRITIQUE :
     - password JAMAIS retourné dans les API responses
     - hashed_password: argon2/bcrypt (JAMAIS plaintext en DB)
     - is_deleted: soft-delete (conservation pour audit)
     - is_active: désactivation temporaire sans suppression
     - last_login_at: détection de comptes dormants/activité suspecte
     
-    🏢 MULTI-TENANT :
+     MULTI-TENANT :
     → Chaque user appartient à UN SEUL tenant
     → Un user du Tenant A ne voit PAS les données du Tenant B
     → RLS PostgreSQL filtre automatiquement par tenant_id
     
-    📋 Champs principaux:
+     Champs principaux:
     - id: UUID (empêche énumération des users)
     - tenant_id: Tenant propriétaire (clé étrangère)
     - role_id: Rôle RBAC (permissions)
@@ -47,11 +36,7 @@ class User(TenantModel):  # 🏗️ Hérite de TenantModel → tenant_id, create
     - user_metadata: Configuration flexible JSON
     """
     
-    __tablename__ = "users"  # 📊 Table PostgreSQL
-    
-    # ==========================================================================
-    # 🆔 IDENTIFICATION
-    # ==========================================================================
+    __tablename__ = "users"  
     
     id = Column(
         UUID(as_uuid=True),                 # Type UUID
@@ -59,12 +44,6 @@ class User(TenantModel):  # 🏗️ Hérite de TenantModel → tenant_id, create
         default=uuid4,                      # 🎲 UUID aléatoire auto-généré
         comment="Identifiant unique (empêche énumération)"
     )
-    # 🔐 SÉCURITÉ : Pourquoi UUID et pas 1, 2, 3... ?
-    # → Empêche l'énumération : impossible de tester /users/1, /users/2...
-    # → Impossible de deviner le nombre total d'users
-    # → Impossible de prédire l'ID du prochain user
-    
-    # ⚠️ tenant_id est déjà défini dans TenantModel (pas besoin de le redéfinir)
     
     role_id = Column(
         UUID(as_uuid=True),
@@ -74,13 +53,13 @@ class User(TenantModel):  # 🏗️ Hérite de TenantModel → tenant_id, create
         index=True,                                      # 🚀 Index pour performance
         comment="Rôle RBAC (NULL = pas de rôle spécifique)"
     )
-    # 🎭 RBAC (Role-Based Access Control) :
+    #  RBAC (Role-Based Access Control) :
     # → Définit les permissions du user
     # → Exemples : "admin", "editor", "viewer"
     # → NULL = utilisateur sans rôle (permissions par défaut)
     
     # ==========================================================================
-    # 🔐 AUTHENTICATION - Données de connexion
+    #  AUTHENTICATION - Données de connexion
     # ==========================================================================
     
     email = Column(
@@ -89,7 +68,7 @@ class User(TenantModel):  # 🏗️ Hérite de TenantModel → tenant_id, create
         index=True,                         # 🚀 Index pour recherches rapides
         comment="Email (login identifier, unique par tenant)"
     )
-    # 📧 EMAIL UNIQUE PAR TENANT :
+    #  EMAIL UNIQUE PAR TENANT :
     # → alice@example.com peut exister dans Tenant A ET Tenant B
     # → Mais PAS deux fois dans le MÊME tenant
     # → Contrainte unique composite : (tenant_id, email)
@@ -100,22 +79,22 @@ class User(TenantModel):  # 🏗️ Hérite de TenantModel → tenant_id, create
         nullable=False,                     # OBLIGATOIRE
         comment="Mot de passe hashé (argon2/bcrypt) - JAMAIS plaintext"
     )
-    # 🔒 SÉCURITÉ CRITIQUE :
+    #  SÉCURITÉ CRITIQUE :
     # → JAMAIS stocker le mot de passe en clair
     # → Utiliser argon2 (recommandé) ou bcrypt pour hasher
     # → Hash = fonction unidirectionnelle (impossible de retrouver le password)
     #
-    # 📖 Exemple de hash argon2 :
+    # Exemple de hash argon2 :
     # "$argon2id$v=19$m=65536,t=3,p=4$..."
     #
-    # 💻 Code typique :
+    #  Code typique :
     # from argon2 import PasswordHasher
     # ph = PasswordHasher()
     # hashed = ph.hash("user_password")       # Hasher
     # ph.verify(hashed, "user_password")      # Vérifier → True
     
     # ==========================================================================
-    # 👤 PROFILE - Informations utilisateur
+    #  PROFILE - Informations utilisateur
     # ==========================================================================
     
     full_name = Column(
@@ -123,11 +102,11 @@ class User(TenantModel):  # 🏗️ Hérite de TenantModel → tenant_id, create
         nullable=True,                      # ✅ Optionnel
         comment="Nom complet de l'utilisateur"
     )
-    # 📝 Exemples : "Alice Dupont", "Bob Martin"
-    # 💡 Affiché dans l'UI au lieu de l'email
+    #  Exemples : "Alice Dupont", "Bob Martin"
+    #  Affiché dans l'UI au lieu de l'email
     
     # ==========================================================================
-    # 🚦 STATUS - État du compte
+    #  STATUS - État du compte
     # ==========================================================================
     
     is_active = Column(
@@ -137,12 +116,12 @@ class User(TenantModel):  # 🏗️ Hérite de TenantModel → tenant_id, create
         index=True,                         # 🚀 Index (requêtes fréquentes)
         comment="Compte actif ou désactivé (soft-disable)"
     )
-    # 🔴 SOFT DISABLE :
+    # SOFT DISABLE :
     # → is_active = False → user ne peut plus se connecter
     # → Mais ses données restent (documents, logs, etc.)
     # → Peut être réactivé facilement
     #
-    # 💡 Cas d'usage :
+    #  Cas d'usage :
     # - Employé en congé
     # - Compte suspendu temporairement
     # - Attente de paiement
@@ -154,42 +133,22 @@ class User(TenantModel):  # 🏗️ Hérite de TenantModel → tenant_id, create
         index=True,                         # 🚀 Index (filtrage fréquent)
         comment="Soft-delete pour audit trail (JAMAIS de hard delete)"
     )
-    # 🗑️ SOFT DELETE PATTERN :
-    # → UPDATE users SET is_deleted = true (au lieu de DELETE)
-    #
-    # ✅ AVANTAGES :
-    # - Conservation de l'historique complet (audit, RGPD)
-    # - Restauration facile du compte
-    # - Foreign keys restent valides
-    # - Conformité légale (conservation de données)
-    #
-    # 🔍 Usage :
-    # db.query(User).filter(User.is_deleted == False, User.is_active == True)
     
-    # ==========================================================================
-    # 🔐 SECURITY AUDIT - Traçabilité
-    # ==========================================================================
+
+    email_verified = Column(
+        Boolean,
+        nullable=False,                     # OBLIGATOIRE
+        default=False,                      # 🔴 Non vérifié par défaut
+        index=True,                         # 🚀 Index (filtrage fréquent)
+        comment="Email vérifié via confirmation link (TTL 24h)"
+    )
     
     last_login_at = Column(
         DateTime(timezone=True),            # DateTime avec timezone
         nullable=True,                      # ✅ Optionnel (NULL si jamais connecté)
         comment="Dernière connexion (NULL si jamais connecté)"
     )
-    # ⏰ AUDIT DE SÉCURITÉ :
-    # → Mis à jour à chaque login réussi
-    # → Détecte :
-    #   - Comptes dormants (pas de login depuis 6+ mois)
-    #   - Activité suspecte (login depuis localisation inhabituelle)
-    #   - Comptes compromis
-    #
-    # 💻 Code (dans endpoint de login) :
-    # from datetime import datetime, timezone
-    # user.last_login_at = datetime.now(timezone.utc)
-    # db.commit()
     
-    # ==========================================================================
-    # ⚙️ CONFIGURATION FLEXIBLE - Paramètres personnalisés
-    # ==========================================================================
     
     user_metadata = Column(
         "metadata",
@@ -235,20 +194,20 @@ class User(TenantModel):  # 🏗️ Hérite de TenantModel → tenant_id, create
         back_populates="users",
         foreign_keys=[role_id]
     )
-    # 📖 Usage : user.role → Objet Role
+    #  Usage : user.role → Objet Role
     # Exemple : if user.role.name == "admin": ...
     
     auth_sessions = relationship(
-        "AuthSession",                      # 🔑 Sessions actives
+        "AuthSession",                   
         back_populates="user",
         cascade="all, delete-orphan",       # Si user supprimé → sessions supprimées
         foreign_keys="AuthSession.user_id"
     )
-    # 📖 Usage : user.auth_sessions → Liste des sessions
-    # 💡 Permet de déconnecter un user de tous ses appareils
+    # Usage : user.auth_sessions → Liste des sessions
+    # Permet de déconnecter un user de tous ses appareils
     
     login_attempts = relationship(
-        "LoginAttempt",                     # 📝 Tentatives de connexion
+        "LoginAttempt",                     
         back_populates="user",
         foreign_keys="LoginAttempt.user_id"
     )

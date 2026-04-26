@@ -19,10 +19,11 @@ import sys
 from datetime import timezone
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from config import settings
 from logger import logger
-from jobs import run_key_rotation_job, run_session_cleanup_job
+from jobs import run_key_rotation_job, run_session_cleanup_job, run_email_process_job
 
 
 class SchedulerService:
@@ -74,6 +75,21 @@ class SchedulerService:
         )
         
         logger.info("✅ Job configué : Nettoyage des sessions chaque heure")
+        
+        # Job : Traitement des emails en attente (toutes les 30 secondes)
+        self.scheduler.add_job(
+            func=run_email_process_job,
+            trigger=IntervalTrigger(
+                seconds=30,  # Toutes les 30 secondes
+                timezone=timezone.utc
+            ),
+            id="process_email_jobs",
+            name="📧 Traitement des emails en attente",
+            replace_existing=True,
+            misfire_grace_time=60,  # Tolérance 1min si délai
+        )
+        
+        logger.info("✅ Job configué : Traitement des emails toutes les 30 secondes")
     
     def start(self) -> None:
         """Démarre le scheduler."""

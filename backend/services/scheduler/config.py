@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     # API Gateway (pour les appels HTTP)
     API_GATEWAY_URL: str = "http://api-gateway:8000"
     API_GATEWAY_SECRET: str = ""  # Secret header d'authentification
-    SCHEDULER_SECRET: str = "scheduler-dev-secret-change-in-production"  # Secret pour endpoint cleanup
+    SCHEDULER_SECRET: str = ""  # Secret pour endpoint cleanup
     
     # Database (optionnel, si accès direct nécessaire)
     DATABASE_URL: Optional[str] = None
@@ -42,3 +42,9 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+if not settings.SCHEDULER_SECRET:
+    raise RuntimeError(
+        "SCHEDULER_SECRET is not set. "
+        "Define it in environment or .env file before starting the scheduler."
+    )

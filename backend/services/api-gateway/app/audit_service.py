@@ -7,7 +7,6 @@ from typing import Optional, Dict, Any
 from uuid import UUID
 from sqlalchemy.orm import Session
 from sqlalchemy import text
-from .models import AuditLog
 import hashlib
 import json
 import logging
@@ -33,8 +32,7 @@ def log_action(
     Enregistre une action dans audit_logs avec hash chain.
     """
 
-    # ✅ FIX : Utiliser text() pour éviter le problème created_at
-    # On récupère uniquement le hash de la dernière entrée sans charger le modèle complet
+    
     result = db.execute(
         text("SELECT hash FROM audit_logs ORDER BY timestamp DESC LIMIT 1")
     ).first()

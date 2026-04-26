@@ -1,0 +1,148 @@
+/* Enhanced Box Styling - Permanent Shadows and Hover Effects */
+
+/* Global box shadow enhancements */
+[class*="rounded-lg"],
+[class*="rounded-xl"],
+[class*="rounded-2xl"] {
+  transition: box-shadow 0.2s ease, transform 0.2s ease, border-color 0.2s ease;
+}
+
+/* Cards and containers with borders - PERMANENT SHADOWS */
+[class*="rounded-lg"][class*="border"],
+[class*="rounded-xl"][class*="border"],
+[class*="rounded-2xl"][class*="border"] {
+  box-shadow: 0 2px 8px rgba(15, 28, 53, 0.12);
+}
+
+[class*="rounded-lg"][class*="border"]:hover,
+[class*="rounded-xl"][class*="border"]:hover,
+[class*="rounded-2xl"][class*="border"]:hover {
+  box-shadow: 0 12px 24px rgba(15, 28, 53, 0.18);
+  transform: translateY(-2px);
+}
+
+/* Alert boxes - PERMANENT SHADOWS */
+.alert-box,
+[class*="bg-red"][class*="rounded"],
+[class*="bg-green"][class*="rounded"],
+[class*="bg-blue"][class*="rounded"],
+[class*="bg-yellow"][class*="rounded"] {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+  transition: box-shadow 0.2s ease, transform 0.2s ease;
+}
+
+.alert-box:hover,
+[class*="bg-red"][class*="rounded"]:hover,
+[class*="bg-green"][class*="rounded"]:hover,
+[class*="bg-blue"][class*="rounded"]:hover,
+[class*="bg-yellow"][class*="rounded"]:hover {
+  box-shadow: 0 8px 16px rgba(0, 0, 0, 0.15);
+}
+
+/* Input fields - PERMANENT SHADOWS */
+input[class*="rounded"],
+textarea[class*="rounded"],
+select[class*="rounded"] {
+  transition: box-shadow 0.2s ease, border-color 0.2s ease;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+}
+
+input[class*="rounded"]:hover:not(:disabled),
+textarea[class*="rounded"]:hover:not(:disabled),
+select[class*="rounded"]:hover:not(:disabled) {
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+  border-color: rgba(196, 150, 42, 0.3);
+}
+
+input[class*="rounded"]:focus,
+textarea[class*="rounded"]:focus,
+select[class*="rounded"]:focus {
+  box-shadow: 0 4px 12px rgba(196, 150, 42, 0.25);
+}
+
+/* Buttons - PERMANENT SHADOWS */
+button[class*="rounded"] {
+  transition: box-shadow 0.2s ease, transform 0.1s ease;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+}
+
+button[class*="rounded"]:hover:not(:disabled) {
+  box-shadow: 0 8px 16px rgba(0, 0, 0, 0.18);
+  transform: translateY(-1px);
+}
+
+button[class*="rounded"]:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+/* Feature/Pricing cards - PERMANENT SHADOWS & ENHANCED HOVER */
+[class*="feature"],
+[class*="pricing"],
+[class*="card"] {
+  box-shadow: 0 4px 12px rgba(15, 28, 53, 0.12);
+  transition: all 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+[class*="feature"]:hover,
+[class*="pricing"]:hover,
+[class*="card"]:hover {
+  box-shadow: 0 16px 32px rgba(15, 28, 53, 0.2);
+  transform: translateY(-4px);
+}
+
+/* Modal/Overlay boxes - STRONG PERMANENT SHADOWS */
+[role="dialog"],
+[class*="modal"],
+[class*="overlay"] {
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.25);
+}
+
+/* Table rows - PERMANENT SUBTLE SHADOWS */
+table tbody tr {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  transition: background-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+table tbody tr:hover {
+  background-color: rgba(245, 243, 238, 0.5);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+}
+
+/* Status badges - PERMANENT SHADOWS */
+[class*="badge"],
+[class*="chip"] {
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.1);
+  transition: all 0.2s ease;
+}
+
+[class*="badge"]:hover,
+[class*="chip"]:hover {
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.15);
+  transform: scale(1.02);
+}
+
+/* Links that act like boxes - PERMANENT SHADOWS */
+a[class*="rounded"][class*="border"],
+a[class*="rounded"][class*="bg"] {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+  transition: all 0.2s ease;
+}
+
+a[class*="rounded"][class*="border"]:hover,
+a[class*="rounded"][class*="bg"]:hover {
+  box-shadow: 0 8px 16px rgba(0, 0, 0, 0.18);
+  transform: translateY(-2px);
+}
+
+/* Smooth transitions for all box-like elements */
+[class*="bg-white"],
+[class*="bg-cream"],
+[class*="bg-gray"] {
+  transition: box-shadow 0.2s ease, transform 0.2s ease, border-color 0.2s ease;
+}
+
+/* Focus states for accessibility */
+*:focus-visible {
+  outline: 2px solid rgba(196, 150, 42, 0.5);
+  outline-offset: 2px;
+}

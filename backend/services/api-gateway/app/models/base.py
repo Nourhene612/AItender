@@ -12,8 +12,6 @@
 #
 # ==============================================================================
 
-from datetime import datetime
-from uuid import uuid4
 from sqlalchemy import Column, DateTime, ForeignKey, func
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.dialects.postgresql import UUID

@@ -19,6 +19,7 @@ from .jwt_handler import (
     reset_jwt_handler,       # ✅ Ajouté — nécessaire pour key_manager.py
     create_access_token,
     create_refresh_token,
+    create_partial_token,
     verify_jwt_token,
 )
 
@@ -70,7 +71,12 @@ __all__ = [
     # API publique
     "create_access_token",
     "create_refresh_token",
+    "create_partial_token",
     "verify_jwt_token",
+    # Key Manager
+    "get_key_manager",
+    "reset_key_manager",
+    "check_and_rotate_keys",
     # Rotation des clés (fichier)
     "should_rotate_keys",
     "rotate_eddsa_keys",

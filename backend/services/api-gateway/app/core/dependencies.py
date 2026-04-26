@@ -30,7 +30,6 @@ from uuid import UUID
 
 from ..database import get_db as _get_db, set_tenant_context
 from ..auth import get_current_user as _get_current_user
-from ..models.user import User
 from ..security.api_keys import verify_api_key
 
 # ✅ Importer depuis authz.py qui est lui-même la source centralisée

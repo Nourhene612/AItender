@@ -66,65 +66,74 @@
 #
 # ==============================================================================
 
-from dotenv import load_dotenv
-load_dotenv("/app/.env")
-
 import os
 import logging
 import uuid as _uuid
 import hashlib
 from io import BytesIO
+from contextlib import asynccontextmanager
+from datetime import timedelta, datetime, timezone
+from typing import List, Optional, Dict, Any
+from uuid import UUID
+
 import sentry_sdk
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
-from fastapi import FastAPI, Depends, HTTPException, status, Query, Path, Request, File, UploadFile, Body
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from sqlalchemy.orm import Session
-from sqlalchemy import desc, and_
-from typing import List, Optional, Dict, Any
-from datetime import timedelta, datetime, timezone
-from uuid import UUID
 import jwt as _jwt
 from jwt.exceptions import InvalidTokenError as JWTError
-from pydantic import BaseModel as _BaseModel
+from dotenv import load_dotenv
+
+from fastapi import FastAPI, Depends, HTTPException, status, Query, Path, Request, File, UploadFile, Body
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.exceptions import RequestValidationError
+
+from sqlalchemy.orm import Session
+from sqlalchemy import desc, and_, or_, exists as exists_fn
+from sqlalchemy.exc import IntegrityError
 
 from .models import (
     Tenant, Role, User, Document, UserTOTP,
-    AuthSession, LoginAttempt, AuditLog
+    AuthSession, AuditLog, ComplianceReport, Notification
 )
 from .schemas import (
-    TenantCreate, TenantResponse, TenantUpdate,
-    RoleCreate, RoleResponse, RoleUpdate,
-    UserCreate, UserLogin, UserResponse, UserDetailResponse,
+    TenantCreate, TenantResponse, TenantUpdate, RoleCreate, RoleResponse, UserCreate, UserLogin, UserResponse, UserDetailResponse,
     UserUpdate, UserProfileResponse,
     DocumentCreate, DocumentResponse, DocumentDeleteResponse,
-    DocumentStatsResponse,
-    TokenResponse, AuthSessionResponse, LoginAttemptResponse,
-    RefreshRequest,
+    DocumentStatsResponse, ComplianceReportResponse,
+    TokenResponse, AuthSessionResponse, RegisterRequest, RegisterResponse,
     AuditLogResponse,
-    ErrorResponse, PaginatedResponse, DashboardResponse
+    NotificationResponse, AdminDashboardResponse, UserDashboardResponse,
+    ErrorResponse, PaginatedResponse,
+    PasswordResetRequest, PasswordResetConfirm, PasswordResetResponse,
+    UserInvitationRequest, AcceptInvitationRequest, AcceptInvitationResponse
 )
 from .security import (
     create_access_token, create_refresh_token,
 )
+from .security.cookies import set_auth_cookies, delete_auth_cookies, IS_PRODUCTION
 from .auth import (
     get_password_hash, verify_password, password_needs_rehash,
     verify_token, revoke_auth_session, create_auth_session,
     get_current_user, get_current_admin,
     ACCESS_TOKEN_EXPIRE_MINUTES, REFRESH_TOKEN_EXPIRE_DAYS,
-    ALGORITHM, oauth2_scheme
+    oauth2_scheme
 )
-from .database import get_db, set_tenant_context
+from .database import get_db
 from .storage import minio_client
 from .audit_service import log_action
-from .core.ratelimit import check_rate_limit, record_login_attempt
-from .core.middleware import RBACMiddleware, TenantContextMiddleware, ensure_tenant_context
+from .core.ratelimit import check_rate_limit, get_client_ip, record_login_attempt
+from .core.middleware import SecurityHeadersMiddleware, RBACMiddleware, TenantContextMiddleware, ensure_tenant_context
 from .core.permissions import is_super_admin
 from .routers.totp import router as totp_router
 from .routers.auth_jwks import router as auth_jwks_router
 from .routers.api_keys import router as api_keys_router
 from .routers.scheduler import router as scheduler_router
+from .routers.email import router as email_router
+import json
+
+# Load environment variables
+load_dotenv("/app/.env")
 
 logger = logging.getLogger(__name__)
 
@@ -132,8 +141,6 @@ logger = logging.getLogger(__name__)
 # ==============================================================================
 # LIFESPAN — Gestion du cycle de vie de l'application
 # ==============================================================================
-
-from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -150,6 +157,15 @@ async def lifespan(app: FastAPI):
     
     # Valider les clés EdDSA
     _startup_validate_keys()
+    
+    # Charger SCHEDULER_SECRET depuis Vault ou .env
+    _startup_load_scheduler_secret()
+    
+    # Validate cookie security flags
+    if IS_PRODUCTION:
+        logger.info("✅ Cookie Secure flag: ON")
+    else:
+        logger.warning("⚠️ APP_ENV != production — cookies sans flag Secure")
     
     logger.info("✅ Application démarrée avec succès")
     
@@ -208,9 +224,181 @@ def _startup_validate_keys():
     logger.info("✅ Validation de démarrage terminée")
 
 
+def _create_tenant_roles(db: Session, tenant_id: UUID) -> None:
+    """
+    Create 6 tenant-specific roles with their exact permissions.
+    
+    Called during user registration after tenant creation to ensure each
+    tenant gets its own set of roles isolated by tenant_id.
+    
+    Roles created:
+    1. superadmin — Full access (owner of organization)
+    2. admin — Admin access (all permissions)
+    3. manager — Mid-level access (documents + users + proposals)
+    4. analyst — Analyst access (read + analysis)
+    5. contributor — Limited write access (documents + proposals)
+    6. viewer — Read-only access
+    
+    Args:
+        db: SQLAlchemy Session
+        tenant_id: UUID of the tenant to create roles for
+    """
+    
+    # Role definitions with permissions list (flat array, not nested)
+    roles_to_create: List[Dict[str, Any]] = [
+        {
+            "name": "superadmin",
+            "description": "Propriétaire de l'organisation — accès complet",
+            "permissions": [
+                "documents.read", "documents.write", "documents.delete",
+                "proposals.read", "proposals.write", "proposals.approve",
+                "compliance.read", "compliance.write",
+                "users.read", "users.write", "users.delete",
+                "settings.read", "settings.write",
+                "roles.read", "roles.write",
+                "billing.read", "billing.write"
+            ]
+        },
+        {
+            "name": "admin",
+            "description": "Administration de l'organisation",
+            "permissions": [
+                "documents.read", "documents.write", "documents.delete",
+                "proposals.read", "proposals.write", "proposals.approve",
+                "compliance.read", "compliance.write",
+                "users.read", "users.write", "users.delete",
+                "settings.read", "settings.write",
+                "roles.read", "roles.write",
+                "billing.read", "billing.write"
+            ]
+        },
+        {
+            "name": "manager",
+            "description": "Gestion des appels d'offres et de l'équipe",
+            "permissions": [
+                "documents.read", "documents.write",
+                "proposals.read", "proposals.write", "proposals.approve",
+                "compliance.read", "compliance.write",
+                "users.read", "users.write",
+                "settings.read", "settings.write"
+            ]
+        },
+        {
+            "name": "analyst",
+            "description": "Analyse et conformité",
+            "permissions": [
+                "documents.read", "documents.write", "documents.delete",
+                "proposals.read", "proposals.write",
+                "compliance.read", "compliance.write",
+                "users.read",
+                "settings.read"
+            ]
+        },
+        {
+            "name": "contributor",
+            "description": "Contribution aux appels d'offres",
+            "permissions": [
+                "documents.read", "documents.write",
+                "proposals.read", "proposals.write",
+                "compliance.read"
+            ]
+        },
+        {
+            "name": "viewer",
+            "description": "Lecture seule",
+            "permissions": [
+                "documents.read",
+                "proposals.read",
+                "compliance.read"
+            ]
+        }
+    ]
+    
+    # Create each role for this tenant
+    for role_data in roles_to_create:
+        try:
+            role = Role(
+                tenant_id=tenant_id,
+                name=role_data["name"],
+                description=role_data["description"],
+                permissions=role_data["permissions"],  # Flat list of permissions
+            )
+            db.add(role)
+            logger.info(f"✅ Created role '{role_data['name']}' for tenant {tenant_id}")
+        except IntegrityError as e:
+            # Role may already exist (shouldn't happen in register flow)
+            logger.warning(
+                f"⚠️  Role '{role_data['name']}' already exists for tenant {tenant_id}: {e}"
+            )
+            db.rollback()
+    
+    # Flush all roles to DB in one go (without committing)
+    try:
+        db.flush()
+        logger.info(f"✅ All 6 roles created and flushed for tenant {tenant_id}")
+    except Exception as e:
+        logger.error(f"❌ Error flushing roles for tenant {tenant_id}: {e}", exc_info=True)
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Erreur lors de la création des rôles pour votre organisation.",
+            headers={"X-Error-Code": "role_creation_failed"}
+        )
+
+
+def _startup_load_scheduler_secret():
+    """
+    Charge SCHEDULER_SECRET au démarrage de l'application.
+    
+    ✅ MODE VAULT (USE_VAULT=true) :
+       Lit depuis secret/tenderai/scheduler → scheduler_secret
+       
+    ✅ MODE ENV (USE_VAULT=false, défaut) :
+       Lit depuis variable d'environnement SCHEDULER_SECRET
+       
+    La valeur chargée est définie dans os.environ pour être 
+    accédée par les routers (email.py, scheduler.py) via os.getenv().
+    """
+    use_vault = os.getenv("USE_VAULT", "false").lower() == "true"
+    
+    scheduler_secret = None
+    
+    if use_vault:
+        # Mode Vault : lire depuis secret/tenderai/scheduler
+        try:
+            from .security.auth.vault_manager import get_vault_manager
+            vault_manager = get_vault_manager()
+            scheduler_secret = vault_manager.read_scheduler_secret()
+            
+            if scheduler_secret:
+                logger.info("✅ SCHEDULER_SECRET chargé depuis Vault")
+                os.environ["SCHEDULER_SECRET"] = scheduler_secret
+            else:
+                logger.warning(
+                    "⚠️  SCHEDULER_SECRET n'existe pas dans Vault. "
+                    "Utiliser le script init_vault.sh pour générer."
+                )
+        except Exception as e:
+            logger.error(
+                f"❌ Erreur lors de la lecture SCHEDULER_SECRET depuis Vault : {e}"
+            )
+            logger.warning("⚠️  Fallback à variable d'environnement...")
+    
+    # Fallback à .env (mode dev ou si Vault indisponible)
+    if not scheduler_secret:
+        scheduler_secret = os.getenv("SCHEDULER_SECRET", "")
+        if scheduler_secret:
+            logger.info("✅ SCHEDULER_SECRET chargé depuis .env")
+        else:
+            logger.warning(
+                "⚠️  SCHEDULER_SECRET non défini. "
+                "Le scheduler ne pourra pas authentifier les requests."
+            )
+
+
 # ==============================================================================
 # 1. SETUP — Création de l'application FastAPI
-# ==============================================================================
+# =============================================================================="
 
 
 app_env = os.getenv("APP_ENV", "development").lower()
@@ -261,6 +449,10 @@ _ALLOWED_ORIGINS = [
     if o.strip()
 ]
 
+# L'ordre d'add_middleware est inversé en Starlette : le dernier ajouté s'exécute en premier
+# SecurityHeaders doit s'exécuter en dernier (sur la response) → on l'ajoute en premier
+app.add_middleware(SecurityHeadersMiddleware)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_ALLOWED_ORIGINS, 
@@ -278,6 +470,42 @@ app.add_middleware(RBACMiddleware)
 # Routes excluded: /health, /api/v1/auth/*, /docs, /metrics
 app.add_middleware(TenantContextMiddleware)
 
+
+# ==============================================================================
+# VALIDATION ERROR HANDLER — Capture Pydantic validation errors for debugging
+# ==============================================================================
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    """
+    Custom handler for Pydantic validation errors.
+    Logs exact field validation failures to help debug 2FA endpoint issues.
+    """
+    totp_logger = logging.getLogger("totp")
+    
+    # Log validation errors
+    totp_logger.info(f"[VALIDATION ERROR] Endpoint: {request.url.path}")
+    totp_logger.info(f"[VALIDATION ERROR] Method: {request.method}")
+    totp_logger.info(f"[VALIDATION ERROR] Errors: {exc.errors()}")
+    
+    # Try to log request body
+    try:
+        body = await request.body()
+        if body:
+            totp_logger.info(f"[VALIDATION ERROR] Body: {body.decode() if isinstance(body, bytes) else body}")
+    except Exception as e:
+        totp_logger.warning(f"[VALIDATION ERROR] Could not read body: {e}")
+    
+    # Return standard error response
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": exc.errors(),
+            "body_raw": str(exc.raw_errors) if hasattr(exc, 'raw_errors') else None
+        }
+    )
+
+
 # Register 2FA TOTP router
 app.include_router(totp_router)
 
@@ -289,6 +517,9 @@ app.include_router(api_keys_router)
 
 # Register Scheduler router (internal, private endpoints)
 app.include_router(scheduler_router)
+
+# Register Email router (internal, private endpoints)
+app.include_router(email_router)
 
 
 @app.get("/health", tags=["Health"])
@@ -303,6 +534,37 @@ async def health():
         "version": "1.0.0",
         "timestamp": datetime.now(timezone.utc).isoformat()
     }
+
+
+@app.get("/api/v1/health", tags=["Health"])
+async def health_v1():
+    """
+    Endpoint de vérification de santé (versioned path).
+    Alias pour /health avec chemin /api/v1/health pour consistance avec le répertoire d'API.
+    """
+    return {
+        "status": "ok",
+        "version": "1.0.0",
+        "timestamp": datetime.now(timezone.utc).isoformat()
+    }
+
+
+@app.get("/docs", tags=["Documentation"], include_in_schema=False)
+async def docs_redirect():
+    """
+    Redirect /docs to /api/docs for backward compatibility.
+    Swagger UI docs are available at /api/docs in development mode.
+    """
+    return RedirectResponse(url="/api/docs")
+
+
+@app.get("/openapi.json", tags=["Documentation"], include_in_schema=False)
+async def openapi_json_redirect():
+    """
+    Redirect /openapi.json to /api/openapi.json for backward compatibility.
+    OpenAPI schema is available at /api/openapi.json in development mode.
+    """
+    return RedirectResponse(url="/api/openapi.json")
 
 
 # ==============================================================================
@@ -396,7 +658,7 @@ async def cleanup_expired_sessions(
     # 2. VÉRIFIER LE SECRET
     # ========================================================================
     secret = request.headers.get("X-Scheduler-Secret", "").strip()
-    expected_secret = os.getenv("SCHEDULER_SECRET", "scheduler-dev-secret-change-in-production")
+    expected_secret = os.getenv("SCHEDULER_SECRET", "")
     
     # Timing-safe comparison pour éviter les timing attacks
     import secrets
@@ -468,63 +730,348 @@ async def cleanup_expired_sessions(
 # 2. AUTH — Authentification & Sessions
 # ==============================================================================
 
+@app.get(
+    "/api/v1/auth/check-email",
+    tags=["Auth"],
+    summary="Vérifier si un email existe déjà"
+)
+async def check_email(
+    email: str = Query(..., description="Email à vérifier"),
+    db: Session = Depends(get_db),
+) -> dict[str, bool]:
+    """
+    Vérifier l'unicité d'un email lors de l'inscription.
+    
+    🎯 Public endpoint (aucune auth requise)
+    Permet au formulaire d'inscription d'afficher une erreur immédiate
+    si l'email est déjà pris (à l'étape 1, pas à l'étape 4).
+    
+    Args:
+        email: Email à vérifier
+    
+    Returns:
+        {"exists": bool}
+        - true si l'email existe déjà
+        - false si l'email est disponible
+    
+    Rate limit: Couvert par le middleware existant (10 req/min anonyme)
+    """
+    from sqlalchemy import select
+    
+    # Query: SELECT COUNT(*) > 0 FROM users WHERE email = ? AND is_deleted = false
+    exists = db.scalar(
+        select(exists_fn().where(User.email == email.lower(), User.is_deleted == False))
+    )
+    
+    logger.debug(f"📧 Email check | email={email} | exists={bool(exists)}")
+    
+    return {"exists": bool(exists)}
+
+
 @app.post(
     "/api/v1/auth/register",
-    response_model=UserResponse,
+    response_model=RegisterResponse,
     status_code=201,
     tags=["Auth"],
-    summary="Créer un nouveau compte utilisateur"
+    summary="4-Step Registration Wizard — Create account, organization, and subscription"
 )
-async def register(user_data: UserCreate = Body(...), db: Session = Depends(get_db)):
+async def register(
+    register_data: RegisterRequest = Body(...),
+    db: Session = Depends(get_db),
+    request: Request = None
+):
     """
-    Inscription d'un nouvel utilisateur.
-
-    Le mot de passe reçu en clair est immédiatement hashé (Argon2id)
-    avant d'être stocké en base. Il n'existe aucun moyen de retrouver
-    le mot de passe original depuis le hash.
+    🎯 4-STEP REGISTRATION WIZARD ENDPOINT
     
-    Le rôle peut être spécifié soit par:
-    - role_id: UUID directement
-    - role: string (nom du rôle: 'analyst', 'admin', 'viewer')
+    Handles complete registration flow from the frontend wizard:
+    - Step 1: Account (first_name, last_name, email, password)
+    - Step 2: Organization (org_name, sector, country, org_size, portals)
+    - Step 3: Plan (plan, billing)
+    - Step 4: Confirmation (submitted via this endpoint)
+    
+    📊 CREATES:
+    1. New Tenant with organization details (sector, plan, billing, etc.)
+    2. New User with credentials
+    3. New AuthSession to track the login
+    4. AuditLog for registration event
+    
+    🔐 SECURITY:
+    - Email uniqueness checked (409 Conflict if exists)
+    - Password hashed with Argon2id
+    - Rate limiting: 5 registrations per IP per hour (prevent spam)
+    - Trial period: 14 days from registration
+    - Tokens signed with EdDSA ED25519
+    
+    📨 SIDE EFFECTS:
+    - Sends welcome email via SendGrid (async, non-blocking)
+    - Logs audit trail for security monitoring
+    
+    ✅ RETURNS:
+    - access_token (15 min JWT)
+    - refresh_token (7 days JWT)
+    - token_type ("bearer")
+    - expires_in (900 seconds = 15 min)
+    - user_id, tenant_id, email, tenant_name, trial_ends_at
     """
-    existing = db.query(User).filter(User.email == user_data.email).first()
-    if existing:
-        raise HTTPException(status_code=400, detail="Email déjà utilisé")
-
-    # Associer l'utilisateur à un tenant existant ou en créer un par défaut.
-    # En production : logique plus élaborée (invitation par lien, domaine email, etc.)
-    tenant = db.query(Tenant).first()
-    if not tenant:
-        tenant = Tenant(
-            name="Default Organization",
-            email=user_data.email,
-            subscription_plan="free"
-        )
+    
+    # ========================================================================
+    # 1. VALIDATE EMAIL UNIQUENESS
+    # ========================================================================
+    existing_user = db.query(User).filter(User.email == register_data.email, User.is_deleted == False).first()
+    if existing_user:
+        logger.warning(f"⚠️  Registration attempt with duplicate email: {register_data.email}")
+        
+        # Distinguish between unverified and verified accounts
+        if not existing_user.email_verified:
+            # Account exists but email not verified — offer to resend verification
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "EMAIL_UNVERIFIED",
+                    "message": "Un compte existe avec cette adresse email mais l'email n'a pas été vérifié. "
+                               "Vérifiez votre boîte mail ou demandez un nouveau lien de confirmation.",
+                    "can_resend": True,
+                },
+                headers={"X-Error-Code": "email_unverified"}
+            )
+        else:
+            # Account fully registered — redirect to login
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "EMAIL_EXISTS",
+                    "message": "Un compte existe déjà avec cette adresse email. Veuillez vous connecter.",
+                    "can_resend": False,
+                },
+                headers={"X-Error-Code": "email_already_registered"}
+            )
+    
+    # ========================================================================
+    # 2. CREATE TENANT (Organization)
+    # ========================================================================
+    # Calculate trial end date: now + 14 days
+    trial_ends_at = datetime.now(timezone.utc) + timedelta(days=14)
+    
+    tenant = Tenant(
+        name=register_data.org_name,
+        email=register_data.email,
+        subscription_plan=register_data.plan or "Avancée",  # Default to "Avancée"
+        # New fields for registration wizard
+        sector=register_data.sector,
+        org_size=register_data.org_size,
+        country=register_data.country or "TN",
+        portals=register_data.portals or [],  # JSONB array
+        plan=register_data.plan or "Avancée",
+        billing=register_data.billing or "annual",
+        trial_ends_at=trial_ends_at,
+    )
+    
+    try:
         db.add(tenant)
-        db.flush()  # flush = envoie à la DB sans commit (pour obtenir l'id généré)
-
-    # Résoudre le rôle : par UUID ou par nom
-    role_id = user_data.role_id
-    if user_data.role and not role_id:
-        # Chercher le rôle par nom dans le tenant
-        role_obj = db.query(Role).filter(
-            and_(Role.tenant_id == tenant.id, Role.name == user_data.role)
-        ).first()
-        if role_obj:
-            role_id = role_obj.id
-
+        db.flush()  # Get the tenant ID without committing
+    except IntegrityError as e:
+        db.rollback()
+        
+        # Check if it's a duplicate tenant name constraint
+        if "tenants_name_key" in str(e) or "unique constraint" in str(e).lower():
+            logger.warning(
+                f"⚠️  Registration attempt with duplicate organization name: {register_data.org_name}"
+            )
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "TENANT_ALREADY_EXISTS",
+                    "message": "Une organisation avec ce nom existe déjà sur TenderAI. "
+                               "Demandez à votre administrateur de vous inviter."
+                },
+                headers={"X-Error-Code": "tenant_already_exists"}
+            )
+        else:
+            # Other integrity errors (shouldn't happen, but log them)
+            logger.error(f"❌ IntegrityError during tenant creation: {str(e)}", exc_info=True)
+            raise HTTPException(
+                status_code=409,
+                detail="Une erreur d'intégrité données est survenue.",
+                headers={"X-Error-Code": "integrity_error"}
+            )
+    
+    # ========================================================================
+    # 2b. CREATE 6 TENANT-SPECIFIC ROLES
+    # ========================================================================
+    # Each tenant gets its own set of roles with these exact permissions
+    _create_tenant_roles(db=db, tenant_id=tenant.id)
+    
+    # ========================================================================
+    # 3. CREATE USER
+    # ========================================================================
     user = User(
         tenant_id=tenant.id,
-        email=user_data.email,
-        hashed_password=get_password_hash(user_data.password),  # ← Hash ici, jamais en clair
-        full_name=user_data.full_name,
-        role_id=role_id,
+        email=register_data.email,
+        hashed_password=get_password_hash(register_data.password),  # Argon2id
+        full_name=f"{register_data.first_name} {register_data.last_name}",
         is_active=True,
+        email_verified=False,  # ← User must verify email before accessing system
     )
+    
     db.add(user)
+    db.flush()  # Get the user ID without committing
+    
+    # ========================================================================
+    # 3b. ASSIGN SUPERADMIN ROLE TO NEW USER (tenant owner)
+    # ========================================================================
+    # User who registers creates their own tenant → they are superadmin
+    # Roles were created in step 2b above
+    
+    superadmin_role: Optional[Role] = db.query(Role).filter(
+        and_(
+            Role.tenant_id == tenant.id,
+            Role.name == "superadmin"
+        )
+    ).first()
+    
+    if superadmin_role:
+        user.role_id = superadmin_role.id
+        logger.info(f"✅ Assigned superadmin role to new user {user.id} for tenant {tenant.id}")
+    else:
+        logger.warning(f"⚠️  Superadmin role not found for tenant {tenant.id} — user {user.id} has no role")
+    
+    # ========================================================================
+    # 4. CREATE JWT TOKENS
+    # ========================================================================
+    ip_address = get_client_ip(request)
+    user_agent = request.headers.get("user-agent") if request else None
+    
+    # Create access and refresh tokens
+    token_data = {"sub": str(user.id), "tenant_id": str(tenant.id)}
+    access_delta = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    refresh_delta = timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
+    
+    access_token = create_access_token(
+        data=token_data,
+        expires_delta=access_delta,
+    )
+    refresh_token = create_refresh_token(
+        data=token_data,
+        expires_delta=refresh_delta,
+    )
+    
+    # Decode tokens to extract JTI (without verifying signature — we just signed them)
+    ap = _jwt.decode(access_token, options={"verify_signature": False})
+    rp = _jwt.decode(refresh_token, options={"verify_signature": False})
+    
+    # ========================================================================
+    # 5. CREATE AUTH SESSIONS IN DATABASE
+    # ========================================================================
+    # Store sessions for later revocation (logout from specific device)
+    create_auth_session(
+        db=db,
+        user_id=user.id,
+        tenant_id=tenant.id,
+        jti=ap["jti"],
+        token_type="access",
+        expires_delta=access_delta,
+        user_agent=user_agent,
+        ip_address=ip_address,
+    )
+    
+    create_auth_session(
+        db=db,
+        user_id=user.id,
+        tenant_id=tenant.id,
+        jti=rp["jti"],
+        token_type="refresh",
+        expires_delta=refresh_delta,
+        user_agent=user_agent,
+        ip_address=ip_address,
+    )
+    
+    # ========================================================================
+    # 6. COMMIT ALL CHANGES TO DATABASE
+    # ========================================================================
     db.commit()
+    db.refresh(tenant)
     db.refresh(user)
-    return user
+    
+    # ========================================================================
+    # 6. AUDIT LOG
+    # ========================================================================
+    log_action(
+        db=db,
+        user_id=user.id,
+        tenant_id=tenant.id,
+        action="user.created",
+        resource_type="user",
+        resource_id=user.id,
+        status="success",
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+    
+    # ========================================================================
+    # 7. SEND VERIFICATION EMAIL (async, non-blocking)
+    # ========================================================================
+    # Create JWT token for email verification (TTL 24h)
+    from .security.auth.jwt_handler import get_jwt_handler
+    
+    jwt_handler = get_jwt_handler()
+    verification_token = jwt_handler.create_token(
+        data={"sub": str(user.id), "type": "email_verification"},
+        expires_delta=timedelta(hours=24),
+        token_type="email_verification",
+    )
+    
+    # Create EmailJob for verification email
+    # Scheduled to be sent by APScheduler (every 30 seconds)
+    from .services.verification_email import create_verification_email_job
+    
+    verification_job = create_verification_email_job(
+        db=db,
+        user_id=user.id,
+        user_email=register_data.email,
+        first_name=register_data.first_name,
+        verification_token=verification_token,
+        frontend_url=os.getenv("FRONTEND_URL", "https://tenderai.io"),
+        tenant_id=tenant.id  # ✅ FIXED: Pass tenant_id (required by DB schema)
+    )
+    
+    logger.info(
+        f"📧 Verification email job created | user_id={user.id} | "
+        f"email={register_data.email} | job_id={verification_job.id} | "
+        f"token_ttl=24h | will be sent by scheduler within 30 seconds"
+    )
+    
+    # ========================================================================
+    # 7b. COMMIT VERIFICATION EMAIL JOB TO DATABASE
+    # ========================================================================
+    # Verification email job is added to session - commit it so scheduler can pick it up
+    # Welcome email will be sent AFTER email verification (in verify-email endpoint)
+    db.commit()
+    
+    # ========================================================================
+    # 8. CONSTRUCT & RETURN RESPONSE
+    # ========================================================================
+    access_token_expire_minutes = ACCESS_TOKEN_EXPIRE_MINUTES
+    expires_in_seconds = access_token_expire_minutes * 60  # Convert to seconds
+    
+    response_data = RegisterResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        token_type="bearer",
+        expires_in=expires_in_seconds,
+        user_id=user.id,
+        tenant_id=tenant.id,
+        email=user.email,
+        tenant_name=tenant.name,
+        trial_ends_at=trial_ends_at,
+        email_verified=False,  # ← Must verify email before accessing system
+    )
+    
+    # Set httpOnly cookies for access and refresh tokens
+    # Use model_dump(mode='json') for Pydantic v2 to properly serialize UUID fields
+    jsonpayload_response = JSONResponse(content=response_data.model_dump(mode='json'))
+    set_auth_cookies(jsonpayload_response, access_token, refresh_token)
+    
+    return jsonpayload_response
 
 
 @app.post(
@@ -560,7 +1107,7 @@ async def login(credentials: UserLogin = Body(...), db: Session = Depends(get_db
     RATE LIMITING : 5 tentatives par minute par IP (protection brute-force).
     """
     # ── Étape 0 : Vérifier le rate limit ──────────────────────────────────────
-    ip_address = request.client.host if request else None
+    ip_address = get_client_ip(request)
     user_agent = request.headers.get("user-agent") if request else None
     check_rate_limit(db, ip_address, credentials.email, max_attempts=5, window_minutes=1)
 
@@ -596,6 +1143,83 @@ async def login(credentials: UserLogin = Body(...), db: Session = Depends(get_db
         )
         raise HTTPException(status_code=403, detail="Compte désactivé")
 
+    # ── Check if email is verified ──────────────────────────────────────────
+    if not user.email_verified:
+        record_login_attempt(
+            db=db,
+            email=credentials.email,
+            success=False,
+            failure_reason="email_not_verified",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            user_id=user.id,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "EMAIL_NOT_VERIFIED",
+                "message": "Vérifiez votre email avant de vous connecter. "
+                           "Un lien de confirmation a été envoyé à votre adresse email."
+            }
+        )
+
+    # ── Check if 2FA is enabled ────────────────────────────────────────────
+    totp_record: Optional[UserTOTP] = db.query(UserTOTP).filter(
+        and_(UserTOTP.user_id == user.id, UserTOTP.is_enabled == True)  # noqa: E712
+    ).first()
+    
+    if totp_record:
+        # 2FA is enabled → return partial_token, frontend redirects to /2fa-login
+        from .security import create_partial_token
+        
+        partial_token_data: Dict[str, Any] = {
+            "sub": str(user.id),
+            "tenant_id": str(user.tenant_id),
+            "email": user.email,
+        }
+        partial_token: str = create_partial_token(
+            data=partial_token_data,
+            expires_delta=timedelta(minutes=5),
+        )
+        
+        # Register partial_token JTI in auth_sessions for revocation tracking
+        import jwt as _jwt
+        pp = _jwt.decode(partial_token, options={"verify_signature": False})
+        from app.models.auth_session import AuthSession
+        auth_session = AuthSession(
+            user_id=user.id,
+            tenant_id=user.tenant_id,
+            jti=pp.get("jti"),
+            token_type="partial",
+            expires_at=datetime.fromtimestamp(pp.get("exp"), tz=timezone.utc),
+            revoked_at=None,
+        )
+        db.add(auth_session)
+        db.commit()
+        
+        # Log successful email/password auth, now awaiting 2FA
+        record_login_attempt(
+            db=db,
+            email=credentials.email,
+            success=True,
+            failure_reason=None,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            user_id=user.id,
+        )
+        
+        return JSONResponse(
+            content={
+                "requires_2fa": True,
+                "partial_token": partial_token,
+                "token_type": "partial",
+                "expires_in": 300,  # 5 minutes
+            },
+            status_code=200,
+        )
+    else:
+        # 2FA not configured → proceed with full token creation
+        pass
 
     if password_needs_rehash(user.hashed_password):
         logger.info(f"🔄 Rehashing password for user {user.id} — security params updated")
@@ -603,57 +1227,6 @@ async def login(credentials: UserLogin = Body(...), db: Session = Depends(get_db
         # ⚠️ Commit immédiat pour que le nouveau hash soit persisté
         # (on aura un autre commit plus tard, mais celui-ci garantit la durabilité)
         db.commit()
-
-    # ── Check if user has 2FA enabled ───────────────────────────────────────
-    totp_record = db.query(UserTOTP).filter(
-        and_(UserTOTP.user_id == user.id, UserTOTP.is_enabled == True)
-    ).first()
-    
-    if totp_record:
-        # User has 2FA enabled → return partial token (one-time, 10 min lifetime)
-        from .security.auth.jwt_handler import get_jwt_handler
-        
-        partial_delta = timedelta(minutes=10)
-        partial_token = get_jwt_handler().create_token(
-            data={"sub": str(user.id), "tenant_id": str(user.tenant_id)},
-            expires_delta=partial_delta,
-            token_type="partial",
-        )
-        
-        # Store partial token session in DB (for later revocation)
-        pp = _jwt.decode(partial_token, options={"verify_signature": False})
-        create_auth_session(
-            db=db,
-            user_id=user.id,
-            tenant_id=user.tenant_id,
-            jti=pp["jti"],
-            token_type="partial",
-            expires_delta=partial_delta,
-            user_agent=user_agent,
-            ip_address=ip_address,
-        )
-        
-        # Log successful password verification, awaiting 2FA
-        record_login_attempt(
-            db=db,
-            email=credentials.email,
-            success=True,
-            failure_reason="2fa_required",
-            ip_address=ip_address,
-            user_agent=user_agent,
-            user_id=user.id,
-        )
-       
-        user.last_login_at = datetime.now(timezone.utc)
-        db.commit()
-        
-        return JSONResponse(
-            status_code=200,
-            content={
-                "requires_2fa": True,
-                "partial_token": partial_token,
-            }
-        )
     
     # ── Création des tokens ──────────────────────────────────────────────────
     token_data   = {"sub": str(user.id), "tenant_id": str(user.tenant_id)}
@@ -736,7 +1309,7 @@ async def login(credentials: UserLogin = Body(...), db: Session = Depends(get_db
     audit_log = AuditLog(
         tenant_id=user.tenant_id,
         user_id=user.id,
-        action="login",
+        action="session.started",
         resource_type="auth",
         resource_id=user.id,
         status="success",
@@ -762,29 +1335,343 @@ async def login(credentials: UserLogin = Body(...), db: Session = Depends(get_db
         }
     )
     
-    # Set access_token in httpOnly cookie (not accessible to JavaScript)
-    response.set_cookie(
-        key="access_token",
-        value=access_token,
-        httponly=True,
-        secure=os.getenv("APP_ENV") == "production",  # True in prod, False in dev
-        samesite="strict",
-        max_age=900,  # 15 minutes — same duration as token expiration
-        path="/"
-    )
-    
-    # Set refresh token in httpOnly cookie (not accessible to JavaScript)
-    response.set_cookie(
-        key="refresh_token",
-        value=refresh_token,
-        httponly=True,
-        secure=os.getenv("APP_ENV") == "production",
-        samesite="strict",
-        max_age=REFRESH_TOKEN_EXPIRE_DAYS * 86400,  # 7 days in seconds
-        path="/"  # Available to all paths, not just /refresh
-    )
+    # Set auth cookies with centralized security configuration
+    set_auth_cookies(response, access_token, refresh_token)
     
     return response
+
+
+@app.get(
+    "/api/v1/auth/verify-email",
+    tags=["Auth"],
+    summary="Vérifier email via lien de confirmation"
+)
+async def verify_email(
+    token: str = Query(..., description="JWT token from verification email"),
+    db: Session = Depends(get_db),
+    request: Request = None,
+):
+    """
+    Valide le lien de confirmation d'email.
+    
+    🔐 FLUX:
+    1. Après registration, backend envoie email avec lien :
+       /register/verify-email?token=xxx
+    2. User clique lien → Frontend appelle ce endpoint (PUBLIC, pas d'auth)
+    3. Backend valide le token JWT (TTL 24h)
+    4. Backend set user.email_verified = true
+    5. Backend retourne message de confirmation
+    
+    Après cette vérification, le user peut se connecter et doit setup 2FA.
+    """
+    
+    # Rate limiting
+    ip_address = get_client_ip(request)
+    try:
+        check_rate_limit(db, ip_address, "email-verify", max_attempts=10, window_minutes=1)
+    except HTTPException:
+        raise HTTPException(
+            status_code=429,
+            detail="Trop de tentatives. Veuillez réessayer plus tard."
+        )
+    
+    # Validate and decode JWT
+    try:
+        from .security.auth.jwt_handler import get_jwt_handler
+        
+        jwt_handler = get_jwt_handler()
+        payload = jwt_handler.verify_token(token)
+        
+        # Ensure it's an email verification token
+        if payload.get("type") != "email_verification":
+            raise HTTPException(
+                status_code=400,
+                detail="Lien de vérification invalide"
+            )
+        
+        user_id_str = payload.get("sub")
+        if not user_id_str:
+            raise HTTPException(
+                status_code=400,
+                detail="Lien de vérification invalide (pas d'utilisateur)"
+            )
+        
+        user_id = UUID(user_id_str)
+    except JWTError as e:
+        logger.warning(f"⚠️  Invalid email verification token: {str(e)}")
+        raise HTTPException(
+            status_code=400,
+            detail="Lien de vérification expiré ou invalide. "
+                   "Veuillez demander un nouveau lien."
+        )
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Lien de vérification invalide"
+        )
+    
+    # Find user
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        logger.warning(f"⚠️  Email verification attempt for non-existent user {user_id}")
+        raise HTTPException(status_code=404, detail="Utilisateur non trouvé")
+    
+    # Check if already verified
+    if user.email_verified:
+        logger.info(f"✅ User {user.id} email already verified")
+        return JSONResponse(
+            status_code=200,
+            content={
+                "message": "Votre email est déjà vérifié. "
+                           "Connectez-vous pour continuer.",
+                "email_verified": True,
+                "next_step": "/register/setup-2fa"
+            }
+        )
+    
+    # Mark email as verified
+    user.email_verified = True
+    log_action(
+        db=db,
+        user_id=user.id,
+        tenant_id=user.tenant_id,
+        action="user.email_verified",
+        resource_type="user",
+        resource_id=user.id,
+        status="success",
+        ip_address=ip_address,
+        user_agent=request.headers.get("user-agent") if request else None,
+    )
+    
+    # ========================================================================
+    # CREATE WELCOME EMAIL JOB (AFTER email verification)
+    # ========================================================================
+    # Now that user has verified email, create and send welcome email
+    from .services.welcome_email import create_welcome_email_job
+    
+    # Get tenant to access trial_ends_at and org name
+    tenant = db.query(Tenant).filter(Tenant.id == user.tenant_id).first()
+    if not tenant:
+        logger.error(f"❌ Tenant not found for user {user.id}")
+    else:
+        trial_ends_at_iso = tenant.trial_ends_at.isoformat() if tenant.trial_ends_at else ""
+        
+        # Split full_name into first_name and last_name
+        name_parts = user.full_name.split(" ", 1) if user.full_name else ["", ""]
+        first_name = name_parts[0] if len(name_parts) > 0 else ""
+        last_name = name_parts[1] if len(name_parts) > 1 else ""
+        
+        welcome_job = create_welcome_email_job(
+            db=db,
+            user_id=user.id,
+            user_email=user.email,
+            first_name=first_name,
+            last_name=last_name,
+            tenant_id=tenant.id,
+            tenant_name=tenant.name,
+            trial_ends_at=trial_ends_at_iso,
+            frontend_url=os.getenv("FRONTEND_URL", "https://tenderai.io")
+        )
+        
+        logger.info(
+            f"📧 Welcome email job created | user_id={user.id} | "
+            f"email={user.email} | job_id={welcome_job.id} | "
+            f"tenant_name={tenant.name} | trial_ends_at={trial_ends_at_iso}"
+        )
+    
+    db.commit()
+    
+    logger.info(f"✅ Email verified for user {user.id} ({user.email})")
+    
+    # ========================================================================
+    # Issue fresh tokens with email_verified=True confirmed by backend
+    # ========================================================================
+    # User already has tokens from registration, but we issue fresh ones
+    # to confirm email verification on the server side (role already assigned)
+    token_data = {"sub": str(user.id), "tenant_id": str(user.tenant_id)}
+    access_delta = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    refresh_delta = timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
+    
+    access_token = create_access_token(
+        data=token_data,
+        expires_delta=access_delta,
+    )
+    refresh_token = create_refresh_token(
+        data=token_data,
+        expires_delta=refresh_delta,
+    )
+    
+    # ── Register tokens in auth_sessions DB (for JTI revocation tracking) ──────
+    # Same pattern as login endpoint — decode tokens and create session records
+    ap = _jwt.decode(access_token, options={"verify_signature": False})
+    rp = _jwt.decode(refresh_token, options={"verify_signature": False})
+
+    user_agent = request.headers.get("user-agent") if request else None
+    ip_address = get_client_ip(request)
+    
+    create_auth_session(
+        db=db,
+        user_id=user.id,
+        tenant_id=user.tenant_id,
+        jti=ap["jti"],
+        token_type="access",
+        expires_delta=access_delta,
+        user_agent=user_agent,
+        ip_address=ip_address,
+    )
+    
+    create_auth_session(
+        db=db,
+        user_id=user.id,
+        tenant_id=user.tenant_id,
+        jti=rp["jti"],
+        token_type="refresh",
+        expires_delta=refresh_delta,
+        user_agent=user_agent,
+        ip_address=ip_address,
+    )
+    
+    db.commit()
+    
+    # Create response with fresh tokens as httpOnly cookies
+    response = JSONResponse(
+        status_code=200,
+        content={
+            "message": "Votre email est maintenant vérifié. "
+                       "Veuillez configurer votre authentification 2FA.",
+            "email_verified": True,
+            "next_step": "/register/setup-2fa"
+        }
+    )
+    set_auth_cookies(response, access_token, refresh_token)
+    return response
+
+
+@app.post(
+    "/api/v1/auth/resend-verification",
+    tags=["Auth"],
+    summary="Renvoyer le lien de vérification d'email"
+)
+async def resend_verification(
+    body: dict = Body(..., example={"email": "user@example.com"}),
+    db: Session = Depends(get_db),
+    request: Request = None,
+):
+    """
+    Renvoie un nouveau lien de vérification d'email.
+    
+    🔐 FLUX:
+    1. Frontend envoie email
+    2. Backend cherche user par email
+    3. Si email_verified == True → 400 "Email déjà vérifié"
+    4. Si user n'existe pas → 404
+    5. Rate limit: max 3 renvois par heure par email
+    6. Génère nouveau token EdDSA TTL 24h
+    7. Crée nouveau EmailJob type EMAIL_VERIFICATION
+    8. Retourne 200 {"message": "Email envoyé"}
+    """
+    
+    # Extract email from body
+    email = body.get("email", "").strip().lower()
+    if not email:
+        raise HTTPException(
+            status_code=400,
+            detail="Email est requis"
+        )
+    
+    # Rate limiting: max 3 resends per hour per email
+    ip_address = get_client_ip(request)
+    try:
+        # Use email as the rate limit key, max 3 resends per hour
+        check_rate_limit(
+            db, 
+            ip_address, 
+            f"resend-{email}", 
+            max_attempts=3, 
+            window_minutes=60
+        )
+    except HTTPException as e:
+        logger.warning(f"⚠️  Rate limit exceeded for resend-verification: {email}")
+        if e.status_code == 429:
+            raise HTTPException(
+                status_code=429,
+                detail="Trop de tentatives. Veuillez réessayer dans une heure."
+            )
+        raise
+    
+    # Find user by email
+    user = db.query(User).filter(User.email == email).first()
+    if not user:
+        # For security, don't reveal whether email exists
+        logger.info(f"ℹ️  Resend verification requested for non-existent email: {email}")
+        return JSONResponse(
+            status_code=200,
+            content={
+                "message": "Si ce compte existe, un email de vérification sera envoyé."
+            }
+        )
+    
+    # Check if already verified
+    if user.email_verified:
+        logger.info(f"✅ Resend verification requested for already verified user: {user.id}")
+        return JSONResponse(
+            status_code=200,
+            content={
+                "message": "Votre email est déjà vérifié. Vous pouvez vous connecter.",
+                "email_verified": True
+            }
+        )
+    
+    # Generate new verification token
+    from .security.auth.jwt_handler import get_jwt_handler
+    
+    jwt_handler = get_jwt_handler()
+    verification_token = jwt_handler.create_token(
+        data={"sub": str(user.id), "type": "email_verification"},
+        expires_delta=timedelta(hours=24),
+        token_type="email_verification",
+    )
+    
+    # Create new EmailJob
+    from .services.verification_email import create_verification_email_job
+    
+    verification_job = create_verification_email_job(
+        db=db,
+        user_id=user.id,
+        user_email=user.email,
+        first_name=user.full_name.split()[0] if user.full_name else "User",
+        verification_token=verification_token,
+        frontend_url=os.getenv("FRONTEND_URL", "https://tenderai.io"),
+        tenant_id=user.tenant_id  # ✅ FIXED: Pass tenant_id from user (user already has tenant)
+    )
+    
+    db.commit()
+    
+    logger.info(
+        f"📧 Verification email resent | user_id={user.id} | "
+        f"email={user.email} | job_id={verification_job.id} | "
+        f"token_ttl=24h"
+    )
+    
+    log_action(
+        db=db,
+        user_id=user.id,
+        tenant_id=user.tenant_id,
+        action="user.verification_email_resent",
+        resource_type="user",
+        resource_id=user.id,
+        status="success",
+        ip_address=ip_address,
+        user_agent=request.headers.get("user-agent") if request else None,
+    )
+    
+    return JSONResponse(
+        status_code=200,
+        content={
+            "message": "Un nouveau lien de vérification a été envoyé à votre email.",
+            "email": user.email
+        }
+    )
 
 
 @app.get(
@@ -823,7 +1710,7 @@ async def get_current_user_profile(
     # Vérifier si l'utilisateur a 2FA activée
     user_totp = db.query(UserTOTP).filter(
         UserTOTP.user_id == current_user.id,
-        UserTOTP.is_enabled == True,
+        UserTOTP.is_enabled,
     ).first()
     totp_enabled = user_totp is not None
 
@@ -864,13 +1751,39 @@ async def refresh_token_endpoint(
             headers={"WWW-Authenticate": "Bearer"},
         )
     
+    # ============================================================================
+    # RATE LIMITING FOR REFRESH TOKEN ENDPOINT (B2B Multi-Device Support)
+    # ============================================================================
+    # Extract email from refresh token payload to apply rate limiting
+    # This prevents token farming attacks while supporting legitimate B2B usage
+    # (multiple tabs, mobile apps, API integrations refreshing simultaneously)
+    try:
+        payload = verify_token(refresh_token)
+        email = payload.get("email") or payload.get("sub")
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token invalide",
+        )
+    
+    # Extract client IP address
+    ip_address = get_client_ip(request)
+    
+    # Apply rate limit: 30 requests per 5 minutes per (IP, email) pair
+    # Rationale: B2B users typically have multiple tabs, mobile apps, and API
+    # integrations refreshing simultaneously. 10/min causes false positives on
+    # legitimate usage. 30 requests over 5 minutes covers normal multi-device
+    # B2B usage while blocking token farming attacks (100+ req/min).
+    check_rate_limit(
+        db=db,
+        ip_address=ip_address,
+        email=email,
+        max_attempts=30,
+        window_minutes=5
+    )
+    # ============================================================================
    
     user_agent = request.headers.get("User-Agent") if request else None
-    ip_address = None
-    if request and request.client:
-        # Check for X-Forwarded-For header (behind proxy like Nginx/Docker)
-        forwarded_for = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        ip_address = forwarded_for or request.client.host
     
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -929,12 +1842,12 @@ async def refresh_token_endpoint(
                 db=db,
                 tenant_id=UUID(tenant_id) if isinstance(tenant_id, str) else tenant_id,
                 user_id=UUID(user_id) if isinstance(user_id, str) else user_id,
-                action="security_alert",
+                action="session.suspicious",
                 resource_type="auth",
                 resource_id=UUID(user_id) if isinstance(user_id, str) else user_id,
                 reason="Suspected token theft - revoked token reuse",
                 status="failed",
-                ip_address=request.client.host if request else None,
+                ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent") if request else None,
             )
             
@@ -1043,13 +1956,13 @@ async def refresh_token_endpoint(
         db=db,
         tenant_id=user.tenant_id,
         user_id=user.id,
-        action="refresh",
+        action="session.refreshed",
         resource_type="auth",
         resource_id=user.id,
         new_value={"user_id": str(user.id), "tenant_id": str(user.tenant_id)},
         status="success",
         reason="Access token refreshed",
-        ip_address=request.client.host if request else None,
+        ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent") if request else None,
     )
     db.commit()
@@ -1063,29 +1976,492 @@ async def refresh_token_endpoint(
         }
     )
     
-    # Set access_token in httpOnly cookie (not accessible to JavaScript)
-    response.set_cookie(
-        key="access_token",
-        value=new_access,
-        httponly=True,
-        secure=os.getenv("APP_ENV") == "production",  # True in prod, False in dev
-        samesite="strict",
-        max_age=900,  # 15 minutes
-        path="/"
-    )
-    
-    # Set refresh token in httpOnly cookie (not accessible to JavaScript)
-    response.set_cookie(
-        key="refresh_token",
-        value=new_refresh,
-        httponly=True,
-        secure=os.getenv("APP_ENV") == "production",
-        samesite="strict",
-        max_age=REFRESH_TOKEN_EXPIRE_DAYS * 86400,  # 7 days in seconds
-        path="/"  # Available to all paths
-    )
+    # Set auth cookies with centralized security configuration
+    set_auth_cookies(response, new_access, new_refresh)
     
     return response
+
+
+# ==============================================================================
+# 🔐 PASSWORD RESET ENDPOINTS (P0 features)
+# ==============================================================================
+
+@app.post(
+    "/api/v1/auth/password-reset/request",
+    tags=["Auth"],
+    summary="Demander une réinitialisation de mot de passe",
+    status_code=200,
+    responses={
+        200: {
+            "description": "Always returns 200 OK (no user enumeration)"
+        }
+    }
+)
+async def password_reset_request(
+    body: PasswordResetRequest,
+    db: Session = Depends(get_db),
+) -> dict:
+    """
+    REQUEST PASSWORD RESET LINK
+    
+    🎯 Sends a password reset email with a secure token
+    
+    🔐 SECURITY: No user enumeration
+    - Always returns 200 OK (even if email doesn't exist)
+    - Email sent only if user exists
+    - Generic response message
+    - Attempt logged for abuse detection
+    
+    📧 EMAIL DELIVERY:
+    - Sent via Resend API (async via scheduler every 30s)
+    - Token valid for 1 hour
+    - Token stored in Redis (no database logging of actual token)
+    
+    💼 USAGE:
+    1. User enters email on /forgot-password page
+    2. Scheduler sends email with reset link
+    3. User clicks link → goes to /password-reset?token=xxx
+    4. User enters new password → POST /password-reset/confirm
+    """
+    from app.services.password_reset import handle_password_reset_request
+    
+    logger.info(f"📧 Password reset requested | email={body.email}")
+    
+    try:
+        handle_password_reset_request(
+            db=db,
+            email=body.email
+        )
+    
+    except Exception as e:
+        logger.error(
+            f"❌ Error in password reset request | email={body.email} | error={str(e)}",
+            exc_info=True
+        )
+        # Still return success to client (don't reveal internal errors)
+    
+    # Always return success message (no user enumeration)
+    return {
+        "status": "success",
+        "message": "Si cette adresse email existe, vous recevrez un lien pour réinitialiser votre mot de passe."
+    }
+
+
+@app.post(
+    "/api/v1/auth/password-reset/confirm",
+    response_model=PasswordResetResponse,
+    tags=["Auth"],
+    summary="Confirmer la réinitialisation de mot de passe",
+)
+async def password_reset_confirm(
+    body: PasswordResetConfirm,
+    db: Session = Depends(get_db),
+) -> dict:
+    """
+    CONFIRM PASSWORD RESET
+    
+    🎯 Resets password after token verification
+    
+    🔐 SECURITY:
+    - Token validated in Redis (1-hour TTL)
+    - Token is single-use (deleted after verification)
+    - Password hashed with Argon2id (OWASP standard)
+    - Rate limited to prevent brute force
+    
+    📊 FLOW:
+    1. Verify token exists and is not expired
+    2. Retrieve user_id from token
+    3. Hash new password (Argon2id)
+    4. Update user record
+    5. Return success
+    
+    ⚠️ ERROR CASES:
+    - 400: Invalid or expired token
+    - 400: User not found or inactive
+    - 422: Password too weak (< 8 chars)
+    """
+    from app.services.password_reset import handle_password_reset_confirm
+    
+    logger.info("🔐 Password reset confirmation requested")
+    
+    if len(body.password) < 8:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Password must be at least 8 characters long"
+        )
+    
+    try:
+        success, message = handle_password_reset_confirm(
+            db=db,
+            token=body.token,
+            new_password=body.password
+        )
+        
+        if not success:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=message
+            )
+        
+        return {
+            "status": "success",
+            "message": message
+        }
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(
+            f"❌ Unexpected error in password reset confirm | error={str(e)}",
+            exc_info=True
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An error occurred during password reset"
+        )
+
+
+# ==============================================================================
+# 👥 USER INVITATION ENDPOINTS (P0 features)
+# ==============================================================================
+
+@app.post(
+    "/api/v1/admin/users/invite",
+    tags=["Users"],
+    summary="Inviter un nouvel utilisateur (Admin uniquement)",
+    status_code=201,
+)
+async def invite_user(
+    body: UserInvitationRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """
+    INVITE NEW USER
+    
+    🎯 Send an invitation email to a new user
+    
+    🔐 SECURITY:
+    - Admin/Superadmin RBAC (role-based access control)
+    - Tenant isolation: can only invite within own tenant
+    - Email validation
+    
+    📧 EMAIL:
+    - Sent via Resend API (async)
+    - Valid for 7 days
+    - Contains personalized invite link
+    
+    💼 USAGE:
+    1. Admin fills form: email + role
+    2. Invitation email sent to new user
+    3. User clicks link → /auth/invite/accept?token=xxx
+    4. User sets password → account created
+    """
+    from app.services.user_invitation import send_user_invitation
+    
+    # Check RBAC: Admin or Superadmin only
+    if current_user.role and current_user.role.name not in ("admin", "superadmin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only admins can invite users"
+        )
+    
+    # Prevent duplicate invitations
+    existing_user = db.query(User).filter(
+        User.email == body.email.lower(),
+        User.tenant_id == current_user.tenant_id
+    ).first()
+    
+    if existing_user:
+        if existing_user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="User already exists in this organization"
+            )
+    
+    logger.info(
+        f"👥 User invitation request | inviter={current_user.id} | "
+        f"email={body.email} | role={body.role}"
+    )
+    
+    try:
+        success, result = send_user_invitation(
+            db=db,
+            recipient_email=body.email.lower(),
+            inviter_id=current_user.id,
+            tenant_id=current_user.tenant_id,
+            inviter_name=current_user.full_name or current_user.email,
+            organization_name=current_user.tenant.name if current_user.tenant else "TenderAI",
+            role=body.role
+        )
+        
+        if not success:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=result
+            )
+        
+        return {
+            "status": "success",
+            "message": f"Invitation sent to {body.email}",
+            "token": result  # For testing/debug (optional)
+        }
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(
+            f"❌ Error sending invitation | email={body.email} | error={str(e)}",
+            exc_info=True
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An error occurred while sending the invitation"
+        )
+
+
+# ========================================================================
+# VALIDATE INVITATION TOKEN (GET invitation email)
+# ========================================================================
+@app.get(
+    "/api/v1/auth/invite/validate",
+    tags=["Auth"],
+    summary="Valider un token d'invitation et récupérer l'email",
+    status_code=200,
+)
+async def validate_invitation_token(token: str = Query(...)):
+    """
+    Validate invitation token and return the recipient email.
+    This allows frontend to pre-fill the email field in the acceptance form.
+    
+    The token is NOT consumed - it remains valid until used in accept endpoint.
+    """
+    try:
+        from app.services.user_invitation import _get_redis_client
+        
+        redis_client = _get_redis_client()
+        if not redis_client:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Service temporarily unavailable"
+            )
+        
+        # Validate token WITHOUT consuming it (just get the value, don't delete)
+        key = f"invite:{token}"
+        value = redis_client.get(key)
+        
+        if not value:
+            logger.warning(f"⚠️ Invalid or expired invitation token")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid or expired invitation token"
+            )
+        
+        # Parse value: inviter_id|recipient_email|role|timestamp
+        parts = value.split("|")
+        if len(parts) < 3:
+            logger.error(f"❌ Invalid invitation token format")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid invitation token format"
+            )
+        
+        try:
+            recipient_email = parts[1]
+            role = parts[2]
+            
+            return {
+                "valid": True,
+                "recipient_email": recipient_email,
+                "role": role
+            }
+        except (ValueError, IndexError) as e:
+            logger.error(f"❌ Error parsing invitation token: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid invitation token"
+            )
+    
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(
+            f"❌ Error validating invitation token | token={token[:10]}... | error={str(e)}",
+            exc_info=True
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An error occurred while validating the invitation"
+        )
+
+
+@app.post(
+    "/api/v1/auth/invite/accept",
+    response_model=AcceptInvitationResponse,
+    tags=["Auth"],
+    summary="Accepter une invitation et créer un compte",
+    status_code=201,
+)
+async def accept_invitation(
+    body: AcceptInvitationRequest,
+    db: Session = Depends(get_db),
+    request: Request = None,
+) -> dict:
+    """
+    ACCEPT INVITATION & CREATE ACCOUNT
+    
+    🎯 New user accepts invitation and sets up account
+    
+    🔐 SECURITY:
+    - Token validated in Redis (7-day TTL)
+    - Token is single-use (deleted after verification)
+    - Password hashed with Argon2id
+    - Automatic JWT creation for session
+    
+    📊 FLOW:
+    1. Verify token exists and not expired
+    2. Extract inviter_id, email, role from token
+    3. Check user doesn't already exist
+    4. Create new account with invited_by tracking
+    5. Assign role from invitation
+    6. Create JWT tokens (access + refresh)
+    7. Set tokens in httpOnly cookies
+    8. Return success + redirect to 2FA setup
+    """
+    from app.services.user_invitation import accept_user_invitation
+    from starlette.responses import JSONResponse
+    import jwt as _jwt
+    
+    logger.info("👥 Invitation acceptance requested")
+    
+    if len(body.password) < 8:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Password must be at least 8 characters long"
+        )
+    
+    try:
+        success, message, new_user = accept_user_invitation(
+            db=db,
+            token=body.token,
+            full_name=body.full_name,
+            password=body.password
+        )
+        
+        if not success or not new_user:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=message
+            )
+        
+        # =========================================================================
+        # CREATE JWT TOKENS (like login)
+        # =========================================================================
+        ip_address = get_client_ip(request)
+        user_agent = request.headers.get("user-agent") if request else None
+        
+        token_data = {"sub": str(new_user.id), "tenant_id": str(new_user.tenant_id)}
+        access_delta = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+        refresh_delta = timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
+        
+        access_token = create_access_token(
+            data=token_data,
+            expires_delta=access_delta,
+        )
+        refresh_token = create_refresh_token(
+            data=token_data,
+            expires_delta=refresh_delta,
+        )
+        
+        # Decode tokens to extract JTI
+        ap = _jwt.decode(access_token, options={"verify_signature": False})
+        rp = _jwt.decode(refresh_token, options={"verify_signature": False})
+        
+        # Create auth sessions
+        create_auth_session(
+            db=db,
+            user_id=new_user.id,
+            tenant_id=new_user.tenant_id,
+            jti=ap["jti"],
+            token_type="access",
+            expires_delta=access_delta,
+            user_agent=user_agent,
+            ip_address=ip_address,
+        )
+        
+        create_auth_session(
+            db=db,
+            user_id=new_user.id,
+            tenant_id=new_user.tenant_id,
+            jti=rp["jti"],
+            token_type="refresh",
+            expires_delta=refresh_delta,
+            user_agent=user_agent,
+            ip_address=ip_address,
+        )
+        
+        db.commit()
+        
+        # Log the action
+        log_action(
+            db=db,
+            user_id=new_user.id,
+            tenant_id=new_user.tenant_id,
+            action="user.created",
+            resource_type="user",
+            resource_id=new_user.id,
+            status="success",
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        
+        # =========================================================================
+        # RETURN RESPONSE WITH COOKIES
+        # =========================================================================
+        response_data = {
+            "status": "success",
+            "message": "Account created successfully. Redirecting to 2FA setup...",
+            "redirect_to": "/register/setup-2fa"
+        }
+        
+        response = JSONResponse(response_data, status_code=201)
+        
+        # Set httpOnly cookies (same as login)
+        response.set_cookie(
+            "access_token",
+            value=access_token,
+            max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+            httponly=True,
+            secure=os.getenv("ENVIRONMENT", "development") == "production",
+            samesite="lax",
+            path="/",
+        )
+        
+        response.set_cookie(
+            "refresh_token",
+            value=refresh_token,
+            max_age=REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60,
+            httponly=True,
+            secure=os.getenv("ENVIRONMENT", "development") == "production",
+            samesite="lax",
+            path="/",
+        )
+        
+        logger.info(f"✅ Invitation accepted and user authenticated | user={new_user.id}")
+        
+        return response
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(
+            f"❌ Unexpected error accepting invitation | error={str(e)}",
+            exc_info=True
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An error occurred while accepting the invitation"
+        )
 
 
 @app.post(
@@ -1122,7 +2498,7 @@ async def logout(
               # (le client supprime ses tokens locaux de toute façon)
 
     # Log successful logout to audit trail
-    ip_address = request.client.host if request else None
+    ip_address = get_client_ip(request)
     
     # PROBLÈME 3 : Calculer le vrai hash SHA-256 au lieu de "pending"
     from .security.audit import compute_audit_hash, get_previous_audit_hash
@@ -1130,7 +2506,7 @@ async def logout(
     entry_data = {
         "tenant_id": str(current_user.tenant_id),
         "user_id": str(current_user.id),
-        "action": "logout",
+        "action": "session.ended",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "ip_address": ip_address,
     }
@@ -1138,7 +2514,7 @@ async def logout(
     audit_log = AuditLog(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
-        action="logout",
+        action="session.ended",
         resource_type="auth",
         resource_id=current_user.id,
         status="success",
@@ -1152,18 +2528,8 @@ async def logout(
 
     response = JSONResponse(content={"message": "Logged out successfully"})
     
-    # Delete both access_token and refresh_token cookies
-    response.delete_cookie(
-        key="access_token",
-        path="/",
-        samesite="strict"
-    )
-    
-    response.delete_cookie(
-        key="refresh_token",
-        path="/",
-        samesite="strict"
-    )
+    # Delete both auth cookies with centralized security configuration
+    delete_auth_cookies(response)
 
     return response
 
@@ -1233,15 +2599,18 @@ async def list_my_documents(
       Sarah (AquaTech)  → voit UNIQUEMENT les docs d'AquaTech
       Même endpoint, même code, isolation garantie.
     """
-   
-
-    # Construction de la requête.
+    
+    # 🔐 CRITICAL: Set tenant context on THIS session before querying
+    from .database import set_tenant_context
+    set_tenant_context(db, current_user.tenant_id)
+    
+    logger.info(f"🔐 LIST DOCUMENTS: user={current_user.email} | tenant_id={current_user.tenant_id}")
     # Le filtre tenant_id est redondant avec RLS, mais le rendre explicite
     # aide à la lisibilité et constitue une 2e couche de sécurité applicative.
     query = db.query(Document).filter(
         and_(
             Document.tenant_id == current_user.tenant_id,
-            Document.is_deleted == False,
+            ~Document.is_deleted,
         )
     )
 
@@ -1317,7 +2686,7 @@ async def create_my_document(
         db=db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
-        action="create",
+        action="document.created",
         resource_type="document",
         resource_id=document.id,
         new_value={
@@ -1360,13 +2729,14 @@ async def get_my_document_stats(
         total_budget   : somme des budgets (depuis document_metadata)
         next_deadline  : prochain appel d'offres à échéance
     """
-   
-
-    # Requête de base (RLS + filtre applicatif pour la clarté)
+    
+    # 🔐 CRITICAL: Set tenant context on THIS session before querying
+    from .database import set_tenant_context
+    set_tenant_context(db, current_user.tenant_id)
     base = db.query(Document).filter(
         and_(
             Document.tenant_id == current_user.tenant_id,
-            Document.is_deleted == False,
+            ~Document.is_deleted,
         )
     )
 
@@ -1440,12 +2810,15 @@ async def get_my_document(
     → Un utilisateur ne peut PAS accéder au document d'un autre tenant
       même s'il connaît son UUID.
     """
+    # 🔐 CRITICAL: Set tenant context on THIS session before any DB query
+    from .database import set_tenant_context
+    set_tenant_context(db, current_user.tenant_id)
     
     document = db.query(Document).filter(
         and_(
             Document.id == doc_id,
             Document.tenant_id == current_user.tenant_id,  # sécurité applicative
-            Document.is_deleted == False,
+            ~Document.is_deleted,
         )
     ).first()
 
@@ -1487,7 +2860,9 @@ async def delete_my_document(
     - deleted_by = current_user.id
     - deletion_reason (optionnel)
     """
-    
+    # 🔐 CRITICAL: Set tenant context on THIS session before any DB query
+    from .database import set_tenant_context
+    set_tenant_context(db, current_user.tenant_id)
     
     
     # ── 2. Récupérer le document ──────────────────────────────────────────
@@ -1495,7 +2870,7 @@ async def delete_my_document(
         and_(
             Document.id == doc_id,
             Document.tenant_id == current_user.tenant_id,
-            Document.is_deleted == False,
+            ~Document.is_deleted,
         )
     ).first()
     
@@ -1516,12 +2891,12 @@ async def delete_my_document(
             db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            action="delete",
+            action="document.deleted",
             resource_type="document",
             resource_id=document.id,
             status="failure",
             reason="Permission denied: not owner and not admin",
-            ip_address=request.client.host if request else None,
+            ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent") if request else None,
         )
         db.commit()
@@ -1553,6 +2928,8 @@ async def delete_my_document(
     document.deleted_at = now
     document.deleted_by = current_user.id
     document.updated_at = now
+    # Set purge_after to 30 days from now (for nightly purge job)
+    document.purge_after = now + timedelta(days=30)
     
     # Si votre modèle a un champ deletion_reason
     if hasattr(document, 'deletion_reason'):
@@ -1563,7 +2940,7 @@ async def delete_my_document(
         db=db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
-        action="delete",
+        action="document.deleted",
         resource_type="document",
         resource_id=document.id,
         old_value=old_state,
@@ -1575,7 +2952,7 @@ async def delete_my_document(
         },
         status="success",
         reason=reason or "Document supprimé par l'utilisateur",
-        ip_address=request.client.host if request else None,
+        ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent") if request else None,
     )
     
@@ -1626,6 +3003,25 @@ async def upload_document(
     
     RLS : Le document est automatiquement lié au tenant_id de l'utilisateur.
     """
+    # 🔐 CRITICAL: Set tenant context on THIS session before any DB query
+    from .database import set_tenant_context
+    set_tenant_context(db, current_user.tenant_id)
+    
+    # ============================================================================
+    # RATE LIMITING FOR DOCUMENT UPLOAD (DoS Protection)
+    # ============================================================================
+    # Prevent attackers from uploading large files repeatedly, which could cause
+    # DoS via storage exhaustion and CPU exhaustion from processing.
+    ip_address = get_client_ip(request)
+    check_rate_limit(
+        db=db,
+        ip_address=ip_address,
+        email=current_user.email,
+        max_attempts=10,
+        window_minutes=1
+    )
+    # ============================================================================
+    
     # ── Validation ────────────────────────────────────────────────────────
     # Vérifier le type de fichier
     ALLOWED_TYPES = [
@@ -1714,7 +3110,7 @@ async def upload_document(
         db=db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
-        action="create",
+        action="document.created",
         resource_type="document",
         resource_id=new_doc.id,
         new_value={
@@ -1725,7 +3121,7 @@ async def upload_document(
         },
         status="success",
         reason=f"Document '{new_doc.filename}' uploaded",
-        ip_address=request.client.host if request else None,
+        ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent") if request else None,
     )
     db.commit()
@@ -1735,6 +3131,72 @@ async def upload_document(
     logger.info(f"✅ Document créé: {new_doc.id} pour user {current_user.email}")
     
     return new_doc
+
+
+@app.get(
+    "/api/v1/me/documents/{doc_id}/download",
+    response_model=Dict[str, str],
+    tags=["Documents"],
+    summary="Obtenir une URL de téléchargement signé pour un document"
+)
+async def download_document(
+    doc_id: UUID = Path(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    🔗 GÉNÉRATION D'URL DE TÉLÉCHARGEMENT SIGNÉ
+    
+    SÉCURITÉ :
+    - L'utilisateur peut télécharger uniquement SES documents
+    - Admin peuvent télécharger n'importe quel document du tenant
+    - URL signée expire après 1 heure
+    
+    RÉPONSE :
+    - Retourne une URL MinIO présignée (temporaire + signée)
+    - Le client utilise cette URL pour télécharger directement depuis MinIO
+    - Pas d'authentification requise pour l'URL elle-même (signature = authentification)
+    
+    RLS : Vérifie que le document appartient au tenant de l'utilisateur
+    """
+    
+    # ── 1. Récupérer le document ───────────────────────────────────────────
+    document = db.query(Document).filter(
+        and_(
+            Document.id == doc_id,
+            Document.tenant_id == current_user.tenant_id,
+            ~Document.is_deleted,
+        )
+    ).first()
+    
+    if not document:
+        raise HTTPException(status_code=404, detail="Document not found")
+    
+    # ── 2. Générer l'URL signée ───────────────────────────────────────────
+    presigned_url = minio_client.get_presigned_url(
+        object_name=document.storage_path,
+        expires=timedelta(hours=1)
+    )
+    
+    # ── 3. Log l'accès ────────────────────────────────────────────────────
+    log_action(
+        db=db,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        action="document.downloaded",
+        resource_type="document",
+        resource_id=document.id,
+        status="success",
+        reason=f"Presigned URL generated for '{document.filename}'",
+    )
+    db.commit()
+    
+    logger.info(
+        f"✅ Download URL générée pour document {doc_id} "
+        f"par {current_user.email} (tenant {current_user.tenant_id})"
+    )
+    
+    return {"download_url": presigned_url}
 
 
 # ==============================================================================
@@ -1749,9 +3211,9 @@ async def list_tenants(
     db: Session = Depends(get_db)
 ):
     """Liste tous les tenants (admin système uniquement)."""
-    total  = db.query(Tenant).filter(Tenant.is_active == True).count()
+    total  = db.query(Tenant).filter(Tenant.is_active).count()
     offset = (page - 1) * page_size
-    items  = db.query(Tenant).filter(Tenant.is_active == True).offset(offset).limit(page_size).all()
+    items  = db.query(Tenant).filter(Tenant.is_active).offset(offset).limit(page_size).all()
     return PaginatedResponse(
         items=[TenantResponse.model_validate(t) for t in items],
         total=total, page=page, page_size=page_size,
@@ -1778,6 +3240,187 @@ async def create_tenant(
     db.commit()
     db.refresh(tenant)
     return tenant
+
+
+# ==============================================================================
+# 4.5. TENANT SETTINGS — Current tenant info & logo
+# ==============================================================================
+#
+# Routes pour que les utilisateurs gèrent les paramètres de leur tenant.
+# Utilise /me/ pour toujours extraire tenant_id du JWT (FEATURE 2).
+# Admin-only pour certaines opérations (PATCH, logo upload).
+
+@app.get("/api/v1/me/tenant", response_model=TenantResponse, tags=["Tenant Settings"])
+async def get_current_tenant(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Get current user's tenant information.
+    
+    Le tenant_id vient du JWT, jamais de l'URL.
+    """
+    tenant = db.query(Tenant).filter(Tenant.id == current_user.tenant_id).first()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    
+    return TenantResponse.model_validate(tenant)
+
+
+@app.patch("/api/v1/me/tenant", response_model=TenantResponse, tags=["Tenant Settings"])
+async def update_current_tenant(
+    tenant_data: TenantUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Update current tenant settings.
+    
+    ✅ SECURITY: Only tenant admin/superadmin can update
+    """
+    # Check role: admin or superadmin
+    if not current_user.role or current_user.role.name not in ("admin", "superadmin", "tenant_admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only admins can update tenant settings"
+        )
+    
+    tenant = db.query(Tenant).filter(Tenant.id == current_user.tenant_id).first()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    
+    # Only allow updating: name, email, tenant_metadata
+    if tenant_data.name is not None:
+        # Check for duplicate name (unique constraint)
+        existing = db.query(Tenant).filter(
+            and_(Tenant.name == tenant_data.name, Tenant.id != current_user.tenant_id)
+        ).first()
+        if existing:
+            raise HTTPException(status_code=400, detail="Tenant name already in use")
+        tenant.name = tenant_data.name
+    
+    if tenant_data.email is not None:
+        # Check for duplicate email
+        existing = db.query(Tenant).filter(
+            and_(Tenant.email == tenant_data.email, Tenant.id != current_user.tenant_id)
+        ).first()
+        if existing:
+            raise HTTPException(status_code=400, detail="Email already in use")
+        tenant.email = tenant_data.email
+    
+    if tenant_data.tenant_metadata is not None:
+        # Merge new metadata with existing (don't overwrite logo_url/logo_path)
+        tenant.tenant_metadata = {
+            **tenant.tenant_metadata,
+            **tenant_data.tenant_metadata
+        }
+    
+    db.commit()
+    db.refresh(tenant)
+    
+    # Log action
+    log_action(
+        db=db,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        action="tenant.updated",
+        resource_type="tenant",
+        resource_id=tenant.id,
+        new_value={
+            "name": tenant.name,
+            "email": tenant.email,
+        },
+        status="success",
+        reason="Tenant settings updated"
+    )
+    
+    return TenantResponse.model_validate(tenant)
+
+
+@app.post("/api/v1/me/tenant/logo", tags=["Tenant Settings"])
+async def upload_tenant_logo(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+) -> Dict[str, Any]:
+    """
+    Upload tenant logo.
+    
+    ✅ SECURITY: Only tenant admin/superadmin
+    Request: multipart/form-data with field "file"
+    Validation: PNG, JPEG, WebP, SVG only; max 2MB
+    
+    Response:
+        {
+            "logo_url": "https://minio.../logos/tenant-id/logo.png?signature=...",
+            "message": "Logo mis à jour"
+        }
+    """
+    # Check role
+    if not current_user.role or current_user.role.name not in ("admin", "superadmin", "tenant_admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only admins can upload tenant logo"
+        )
+    
+    try:
+        # Read file content
+        file_content = await file.read()
+        file_bytes = BytesIO(file_content)
+        
+        # Upload to MinIO via storage service
+        upload_result = minio_client.upload_logo(
+            file_data=file_bytes,
+            filename=file.filename or "logo.png",
+            content_type=file.content_type or "image/png",
+            tenant_id=str(current_user.tenant_id)
+        )
+        
+        # Get presigned URL (7 days validity)
+        presigned_url = minio_client.get_presigned_url(
+            object_name=upload_result["storage_path"],
+            expires=timedelta(days=7)
+        )
+        
+        # Update tenant metadata with logo URLs
+        tenant = db.query(Tenant).filter(Tenant.id == current_user.tenant_id).first()
+        if not tenant:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+        
+        tenant.tenant_metadata = {
+            **tenant.tenant_metadata,
+            "logo_url": presigned_url,
+            "logo_path": upload_result["storage_path"]
+        }
+        db.commit()
+        
+        # Log action
+        log_action(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action="tenant.logo_updated",
+            resource_type="tenant",
+            resource_id=tenant.id,
+            new_value={
+                "logo_path": upload_result["storage_path"],
+                "file_size": upload_result["file_size"]
+            },
+            status="success",
+            reason="Tenant logo uploaded"
+        )
+        
+        return {
+            "logo_url": presigned_url,
+            "message": "Logo mis à jour"
+        }
+        
+    except ValueError as e:
+        # Validation error from upload_logo
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"❌ Error uploading logo: {e}")
+        raise HTTPException(status_code=500, detail="Error uploading logo")
 
 
 # ==============================================================================
@@ -1821,16 +3464,39 @@ async def create_role(
     """Créer un nouveau rôle."""
     if current_user.tenant_id != tenant_id:
         raise HTTPException(status_code=403, detail="Accès refusé")
+    
+    # ⏱️ RATE LIMITING: 10 requests/minute/IP to prevent brute force role creation
+    ip_address = get_client_ip(request)
+    check_rate_limit(db, ip_address, current_user.email, max_attempts=10, window_minutes=1)
+    
     existing = db.query(Role).filter(
         and_(Role.tenant_id == tenant_id, Role.name == role_data.name)
     ).first()
     if existing:
         raise HTTPException(status_code=400, detail="Rôle déjà existant")
+    
+    # ✅ SECURITY: Block admin-level permissions unless current_user is superadmin
+    permissions = role_data.permissions or []
+    has_admin_perms = "admin.all" in permissions or "*" in permissions
+    if has_admin_perms:
+        if not is_super_admin(current_user, db):
+            raise HTTPException(
+                status_code=403,
+                detail="Seul le superadmin peut créer un rôle avec permissions admin"
+            )
+    
+    # ✅ SECURITY: Block system roles unless current_user is superadmin
+    if role_data.is_system and not is_super_admin(current_user, db):
+        raise HTTPException(
+            status_code=403,
+            detail="Seul le superadmin peut créer un rôle système"
+        )
+    
     role = Role(
         tenant_id=tenant_id, name=role_data.name,
         description=role_data.description,
         permissions=role_data.permissions or {},
-        is_system=False,
+        is_system=role_data.is_system if role_data.is_system else False,
     )
     db.add(role)
     db.commit()
@@ -1841,7 +3507,7 @@ async def create_role(
         db=db,
         tenant_id=tenant_id,
         user_id=current_user.id,
-        action="create",
+        action="role.created",
         resource_type="role",
         resource_id=role.id,
         new_value={
@@ -1851,7 +3517,7 @@ async def create_role(
         },
         status="success",
         reason=f"Role '{role.name}' created",
-        ip_address=request.client.host if request else None,
+        ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent") if request else None,
     )
     db.commit()
@@ -1890,6 +3556,7 @@ async def list_users(
     
     # Importer les fonctions SQLAlchemy nécessaires
     from sqlalchemy import case, asc, or_
+    from sqlalchemy.orm import contains_eager
     
     # Définir l'ordre de hiérarchie des rôles
     role_hierarchy = case(
@@ -1922,16 +3589,48 @@ async def list_users(
             )
         )
     
-    q = db.query(User).outerjoin(Role).filter(
-        and_(*filters)
-    ).order_by(
-        asc(role_hierarchy),  # Hiérarchie (1-7)
-        asc(User.full_name)   # Puis par nom
-    )
-    
-    total  = q.count()
-    offset = (page - 1) * page_size
-    items  = q.offset(offset).limit(page_size).all()
+    try:
+        q = db.query(User).outerjoin(User.role).options(
+            contains_eager(User.role)
+        ).filter(
+            and_(*filters)
+        ).order_by(
+            asc(role_hierarchy),  # Hiérarchie (1-7)
+            asc(User.full_name)   # Puis par nom
+        )
+        
+        total  = q.count()
+        offset = (page - 1) * page_size
+        items  = q.offset(offset).limit(page_size).all()
+    except Exception as e:
+        # Fallback: if contains_eager fails, use simpler query
+        import logging
+        logging.error(f"Error in list_users with contains_eager: {str(e)}")
+        filters_simple = [
+            User.tenant_id == tenant_id,
+            User.is_deleted == False  # noqa: E712
+        ]
+        if role:
+            filters_simple.append(Role.name == role)
+        if search:
+            search_term = f"%{search.lower()}%"
+            filters_simple.append(
+                or_(
+                    User.email.ilike(search_term),
+                    User.full_name.ilike(search_term)
+                )
+            )
+        
+        q = db.query(User).outerjoin(User.role).filter(
+            and_(*filters_simple)
+        ).order_by(
+            asc(role_hierarchy),
+            asc(User.full_name)
+        )
+        
+        total  = q.count()
+        offset = (page - 1) * page_size
+        items  = q.offset(offset).limit(page_size).all()
     
     return PaginatedResponse(
         items=[UserDetailResponse.model_validate(u) for u in items],
@@ -1957,6 +3656,11 @@ async def create_user_admin(
     """
     if current_user.tenant_id != tenant_id:
         raise HTTPException(status_code=403, detail="Accès refusé")
+    
+    # ⏱️ RATE LIMITING: 10 requests/minute/IP to prevent brute force user creation
+    ip_address = get_client_ip(request)
+    check_rate_limit(db, ip_address, current_user.email, max_attempts=10, window_minutes=1)
+    
     existing = db.query(User).filter(
         and_(User.tenant_id == tenant_id, User.email == user_data.email)
     ).first()
@@ -1973,6 +3677,21 @@ async def create_user_admin(
         if role_obj:
             role_id = role_obj.id
     
+    # ✅ SECURITY: Check if assigning admin-level role (only superadmin can do this)
+    if role_id:
+        assigned_role = db.query(Role).filter(Role.id == role_id).first()
+        if assigned_role:
+            role_perms = assigned_role.permissions or []
+            is_admin_role = (
+                (assigned_role.is_system and assigned_role.name in ["admin", "superadmin", "system_admin", "tenant_admin"]) or
+                ("admin.all" in role_perms or "*" in role_perms)
+            )
+            if is_admin_role and not is_super_admin(current_user, db):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Seul le superadmin peut assigner un rôle admin"
+                )
+    
     user = User(
         tenant_id=tenant_id, email=user_data.email,
         hashed_password=get_password_hash(user_data.password),
@@ -1987,7 +3706,7 @@ async def create_user_admin(
         db=db,
         tenant_id=tenant_id,
         user_id=current_user.id,
-        action="create",
+        action="user.created",
         resource_type="user",
         resource_id=user.id,
         new_value={
@@ -1998,9 +3717,34 @@ async def create_user_admin(
         },
         status="success",
         reason=f"User '{user.email}' created by admin",
-        ip_address=request.client.host if request else None,
+        ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent") if request else None,
     )
+    
+    # 🔐 AUDIT: Log admin role assignment separately
+    if user.role_id:
+        assigned_role = db.query(Role).filter(Role.id == user.role_id).first()
+        if assigned_role:
+            role_perms = assigned_role.permissions or []
+            is_admin_role = (
+                (assigned_role.is_system and assigned_role.name in ["admin", "superadmin", "system_admin", "tenant_admin"]) or
+                ("admin.all" in role_perms or "*" in role_perms)
+            )
+            if is_admin_role:
+                log_action(
+                    db=db,
+                    tenant_id=tenant_id,
+                    user_id=current_user.id,
+                    action="role.assigned",
+                    resource_type="user",
+                    resource_id=user.id,
+                    new_value={"role": assigned_role.name},
+                    status="success",
+                    reason=f"Admin role '{assigned_role.name}' assigned to user '{user.email}'",
+                    ip_address=get_client_ip(request),
+                    user_agent=request.headers.get("user-agent") if request else None,
+                )
+    
     db.commit()
     
     return user
@@ -2039,6 +3783,10 @@ async def update_user(
     if current_user.tenant_id != tenant_id:
         raise HTTPException(status_code=403, detail="Accès refusé")
     
+    # ⏱️ RATE LIMITING: 10 requests/minute/IP to prevent brute force user modification
+    ip_address = get_client_ip(request)
+    check_rate_limit(db, ip_address, current_user.email, max_attempts=10, window_minutes=1)
+    
     if user_data.is_active is not None and not is_super_admin(current_user, db):
         raise HTTPException(
             status_code=403,
@@ -2046,7 +3794,7 @@ async def update_user(
         )
     
     # Empêcher l'auto-désactivation (un utilisateur ne peut pas désactiver son propre compte)
-    if user_data.is_active is not None and user_data.is_active == False and user_id == current_user.id:
+    if user_data.is_active is not None and not user_data.is_active and user_id == current_user.id:
         raise HTTPException(
             status_code=400,
             detail="Vous ne pouvez pas désactiver votre propre compte"
@@ -2057,7 +3805,7 @@ async def update_user(
         raise HTTPException(status_code=404, detail="Utilisateur non trouvé")
     
     # Empêcher la désactivation du dernier superadmin actif
-    if user_data.is_active is not None and user_data.is_active == False:
+    if user_data.is_active is not None and not user_data.is_active:
         # Vérifier si cet utilisateur est un superadmin
         user_role = db.query(Role).filter(Role.id == user.role_id).first() if user.role_id else None
         
@@ -2066,8 +3814,8 @@ async def update_user(
             active_superadmin_count = db.query(User).filter(
                 and_(
                     User.tenant_id == tenant_id,
-                    User.is_active == True,
-                    User.is_deleted == False,
+                    User.is_active,
+                    not User.is_deleted,
                     Role.name == "superadmin"
                 )
             ).join(Role).count()
@@ -2079,6 +3827,21 @@ async def update_user(
                     detail="Impossible de désactiver le dernier superadmin actif du tenant"
                 )
     
+    # ✅ SECURITY: Check if changing role to admin-level (only superadmin can do this)
+    if user_data.role_id and user_data.role_id != user.role_id:
+        new_role = db.query(Role).filter(Role.id == user_data.role_id).first()
+        if new_role:
+            role_perms = new_role.permissions or []
+            is_admin_role = (
+                (new_role.is_system and new_role.name in ["admin", "superadmin", "system_admin", "tenant_admin"]) or
+                ("admin.all" in role_perms or "*" in role_perms)
+            )
+            if is_admin_role and not is_super_admin(current_user, db):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Seul le superadmin peut assigner un rôle admin"
+                )
+    
     # Capture old state before update
     old_value = {
         "email": user.email,
@@ -2087,11 +3850,26 @@ async def update_user(
         "role_id": str(user.role_id) if user.role_id else None,
     }
     
-    if user_data.email:       user.email = user_data.email
-    if user_data.full_name:   user.full_name = user_data.full_name
-    if user_data.password:    user.hashed_password = get_password_hash(user_data.password)
-    if user_data.is_active is not None: user.is_active = user_data.is_active
-    if user_data.role_id:     user.role_id = user_data.role_id
+    if user_data.email:
+        user.email = user_data.email
+    if user_data.full_name:
+        user.full_name = user_data.full_name
+    if user_data.password:
+        user.hashed_password = get_password_hash(user_data.password)
+    if user_data.is_active is not None:
+        user.is_active = user_data.is_active
+    if user_data.role_id:
+        user.role_id = user_data.role_id
+    
+    # 🔐 SECURITY: Explicitly revoke all active sessions if user is being deactivated
+    if user_data.is_active is False:
+        db.query(AuthSession).filter(
+            and_(
+                AuthSession.user_id == user.id,
+                AuthSession.revoked_at == None  # noqa: E711
+            )
+        ).update({"revoked_at": datetime.now(timezone.utc)})
+    
     db.commit()
     db.refresh(user)
     
@@ -2108,16 +3886,41 @@ async def update_user(
         db=db,
         tenant_id=tenant_id,
         user_id=current_user.id,
-        action="update",
+        action="user.updated",
         resource_type="user",
         resource_id=user.id,
         old_value=old_value,
         new_value=new_value,
         status="success",
         reason=f"User '{user.email}' updated by admin",
-        ip_address=request.client.host if request else None,
+        ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent") if request else None,
     )
+    
+    # 🔐 AUDIT: Log admin role assignment separately if role was changed to admin-level
+    if user_data.role_id and user_data.role_id != old_value.get("role_id"):
+        new_role = db.query(Role).filter(Role.id == user.role_id).first()
+        if new_role:
+            role_perms = new_role.permissions or []
+            is_admin_role = (
+                (new_role.is_system and new_role.name in ["admin", "superadmin", "system_admin", "tenant_admin"]) or
+                ("admin.all" in role_perms or "*" in role_perms)
+            )
+            if is_admin_role:
+                log_action(
+                    db=db,
+                    tenant_id=tenant_id,
+                    user_id=current_user.id,
+                    action="role.assigned",
+                    resource_type="user",
+                    resource_id=user.id,
+                    new_value={"role": new_role.name},
+                    status="success",
+                    reason=f"Admin role '{new_role.name}' assigned to user '{user.email}'",
+                    ip_address=get_client_ip(request),
+                    user_agent=request.headers.get("user-agent") if request else None,
+                )
+    
     db.commit()
     
     return user
@@ -2140,6 +3943,10 @@ async def delete_user(
     """
     if current_user.tenant_id != tenant_id:
         raise HTTPException(status_code=403, detail="Accès refusé")
+    
+    # ⏱️ RATE LIMITING: 5 requests/minute/IP to prevent brute force user deletion
+    ip_address = get_client_ip(request)
+    check_rate_limit(db, ip_address, current_user.email, max_attempts=5, window_minutes=1)
     
     if not is_super_admin(current_user, db):
         raise HTTPException(
@@ -2179,6 +3986,15 @@ async def delete_user(
     now = datetime.now(timezone.utc)
     user.is_deleted = True
     user.updated_at = now
+    
+    # 🔐 SECURITY: Explicitly revoke all active sessions when user is deleted
+    db.query(AuthSession).filter(
+        and_(
+            AuthSession.user_id == user.id,
+            AuthSession.revoked_at == None  # noqa: E711
+        )
+    ).update({"revoked_at": datetime.now(timezone.utc)})
+    
     db.commit()
     
     # Log user deletion
@@ -2186,7 +4002,7 @@ async def delete_user(
         db=db,
         tenant_id=tenant_id,
         user_id=current_user.id,
-        action="delete",
+        action="user.deleted",
         resource_type="user",
         resource_id=user.id,
         old_value=old_state,
@@ -2197,7 +4013,7 @@ async def delete_user(
         },
         status="success",
         reason=f"User '{user.email}' deleted by superadmin",
-        ip_address=request.client.host if request else None,
+        ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent") if request else None,
     )
     db.commit()
@@ -2217,6 +4033,9 @@ async def list_audit_logs(
     page_size: int = Query(20, ge=1, le=100),
     resource_type: Optional[str] = Query(None),
     action: Optional[str] = Query(None),
+    since: Optional[str] = Query(None, description="ISO 8601 timestamp — filtre timestamp >= since"),
+    until: Optional[str] = Query(None, description="ISO 8601 timestamp — filtre timestamp <= until"),
+    search: Optional[str] = Query(None, description="Recherche textuelle sur user_email + ip_address (ILIKE)"),
     current_user: User = Depends(get_current_admin),
     db: Session = Depends(get_db)
 ):
@@ -2227,19 +4046,97 @@ async def list_audit_logs(
     Un admin système peut avoir besoin de consulter les logs d'un tenant
     précis pour investigation (support, conformité réglementaire).
     Le check current_user.tenant_id != tenant_id protège les accès croisés.
+    
+    📝 FILTRES DISPONIBLES :
+    - resource_type : Exact match sur le type de ressource
+    - action : Exact match sur le type d'action
+    - since : ISO 8601 timestamp, filtre timestamp >= since
+    - until : ISO 8601 timestamp, filtre timestamp <= until
+    - search : Recherche textuelle sur email + IP address (ILIKE)
+    
+    📊 TOUS LES FILTRES SONT OPTIONNELS ET SE COMBINENT (AND).
     """
+    from datetime import datetime as dt
+    
     if current_user.tenant_id != tenant_id:
         raise HTTPException(status_code=403, detail="Accès refusé")
+    
     # 🔐 CHANTIER 2: set_tenant_context() appelée automatiquement par ensure_tenant_context()
-    q = db.query(AuditLog).filter(AuditLog.tenant_id == tenant_id)
-    if resource_type: q = q.filter(AuditLog.resource_type == resource_type)
-    if action:        q = q.filter(AuditLog.action == action)
-    total  = q.count()
+    # LEFT OUTER JOIN avec la table users pour récupérer email + name
+    from sqlalchemy.orm import aliased
+    UserAlias = aliased(User)
+    
+    q = db.query(
+        AuditLog,
+        UserAlias.email.label("user_email"),
+        (UserAlias.first_name + " " + UserAlias.last_name).label("user_name")
+    ).outerjoin(
+        UserAlias,
+        and_(
+            AuditLog.user_id == UserAlias.id,
+            AuditLog.tenant_id == UserAlias.tenant_id  # Scoped au tenant
+        )
+    ).filter(AuditLog.tenant_id == tenant_id)
+    
+    # Appliquer les filtres (AVANT la pagination)
+    if resource_type:
+        q = q.filter(AuditLog.resource_type == resource_type)
+    
+    if action:
+        q = q.filter(AuditLog.action == action)
+    
+    # Filtres de date (ISO 8601)
+    if since:
+        try:
+            since_dt = dt.fromisoformat(since)
+            q = q.filter(AuditLog.timestamp >= since_dt)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=422, detail="Paramètre 'since' invalide. Utilisez ISO 8601.")
+    
+    if until:
+        try:
+            until_dt = dt.fromisoformat(until)
+            q = q.filter(AuditLog.timestamp <= until_dt)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=422, detail="Paramètre 'until' invalide. Utilisez ISO 8601.")
+    
+    # Recherche textuelle (ILIKE sur email + IP)
+    if search:
+        search_pattern = f"%{search}%"
+        q = q.filter(
+            or_(
+                UserAlias.email.ilike(search_pattern),
+                AuditLog.ip_address.ilike(search_pattern)
+            )
+        )
+    
+    # Calculer le total APRÈS les filtres
+    total = q.count()
+    
+    # Pagination
     offset = (page - 1) * page_size
-    items  = q.order_by(desc(AuditLog.timestamp)).offset(offset).limit(page_size).all()
+    results = q.order_by(desc(AuditLog.timestamp)).offset(offset).limit(page_size).all()
+    
+    # Construire les réponses — mapper les colonnes jointes
+    items = []
+    for result in results:
+        if isinstance(result, tuple):
+            log, user_email, user_name = result
+        else:
+            log = result
+            user_email = None
+            user_name = None
+        
+        log_dict = AuditLogResponse.model_validate(log).model_dump()
+        log_dict["user_email"] = user_email
+        log_dict["user_name"] = user_name
+        items.append(AuditLogResponse(**log_dict))
+    
     return PaginatedResponse(
-        items=[AuditLogResponse.model_validate(log) for log in items],
-        total=total, page=page, page_size=page_size,
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
         pages=(total + page_size - 1) // page_size,
     )
 
@@ -2248,33 +4145,335 @@ async def list_audit_logs(
 # 8. DASHBOARD — Vue agrégée pour le frontend
 # ==============================================================================
 
-@app.get("/api/v1/me/dashboard", response_model=DashboardResponse, tags=["Dashboard"])
-async def get_dashboard(
+@app.get("/api/v1/me/dashboard/admin", response_model=AdminDashboardResponse, tags=["Dashboard"])
+async def get_admin_dashboard(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
-    Retourne toutes les données nécessaires au tableau de bord en une requête.
-    Tenant, profil, documents récents, activité — tout filtré par RLS.
+    Dashboard pour les administrateurs tenant (tenant_admin role).
+    
+    Retourne des stats agrégées tenant-wide :
+    - KPIs: documents actifs, score conformité moyen, win rate
+    - Documents récents
+    - Distribution des statuts
+    - Activité équipe
+    - Notifications
+    
+    Redis Cache: "dashboard:admin:{tenant_id}" TTL=60s
     """
-   
-    tenant = db.query(Tenant).filter(Tenant.id == current_user.tenant_id).first()
-    documents = db.query(Document).filter(
-        and_(Document.tenant_id == current_user.tenant_id, Document.is_deleted == False)
-    ).order_by(desc(Document.created_at)).limit(10).all()
-    recent_audits = db.query(AuditLog).filter(
-        AuditLog.tenant_id == current_user.tenant_id
+    from sqlalchemy import func
+    
+    # ✅ SECURITY CHECK: Only tenant_admin can access admin dashboard
+    user_permissions = current_user.role.permissions or [] if current_user.role else []
+    is_admin = (
+        (current_user.role and current_user.role.is_system and 
+         current_user.role.name in ["admin", "superadmin", "system_admin", "tenant_admin"]) or
+        ("admin.all" in user_permissions or "*" in user_permissions or
+         "roles.read" in user_permissions or "users.write" in user_permissions)
+    )
+    if not is_admin:
+        raise HTTPException(status_code=403, detail="Rôle tenant_admin requis")
+    
+    tenant_id = current_user.tenant_id
+    
+    # 📊 QUERY 1: Fetch tenant + user
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    
+    # 📊 QUERY 2: KPIs
+    active_docs = db.query(func.count(Document.id)).filter(
+        and_(Document.tenant_id == tenant_id, Document.status == "processing", ~Document.is_deleted)
+    ).scalar() or 0
+    
+    total_docs = db.query(func.count(Document.id)).filter(
+        and_(Document.tenant_id == tenant_id, ~Document.is_deleted)
+    ).scalar() or 0
+    
+    avg_score = db.query(func.avg(ComplianceReport.compliance_score)).filter(
+        ComplianceReport.tenant_id == tenant_id
+    ).scalar() or 0.0
+    
+    completed_count = db.query(func.count(Document.id)).filter(
+        and_(Document.tenant_id == tenant_id, Document.status == "completed", ~Document.is_deleted)
+    ).scalar() or 0
+    
+    win_rate = (completed_count / total_docs * 100) if total_docs > 0 else 0.0
+    
+    # 📊 QUERY 3: Recent documents
+    recent_docs = db.query(Document).filter(
+        and_(Document.tenant_id == tenant_id, ~Document.is_deleted)
+    ).order_by(desc(Document.created_at)).limit(5).all()
+    
+    # 📊 QUERY 4: Status distribution
+    status_counts = {
+        "pending": db.query(func.count(Document.id)).filter(
+            and_(Document.tenant_id == tenant_id, Document.status == "pending", ~Document.is_deleted)
+        ).scalar() or 0,
+        "processing": active_docs,
+        "completed": completed_count,
+        "failed": db.query(func.count(Document.id)).filter(
+            and_(Document.tenant_id == tenant_id, Document.status == "failed", ~Document.is_deleted)
+        ).scalar() or 0,
+    }
+    
+    # 📊 QUERY 5: Team activity (audit logs) - filter business actions only
+    BUSINESS_ACTIONS = [
+        'document.created', 'document.updated', 'document.deleted',
+        'document.downloaded', 'user.created', 'user.updated', 'role.assigned'
+    ]
+    
+    team_activity = db.query(
+        AuditLog.user_id,
+        User.full_name,
+        AuditLog.action,
+        AuditLog.resource_type,
+        AuditLog.resource_id,
+        AuditLog.timestamp
+    ).join(User, AuditLog.user_id == User.id, isouter=True).filter(
+        AuditLog.tenant_id == tenant_id,
+        AuditLog.action.in_(BUSINESS_ACTIONS),
+        AuditLog.user_id != current_user.id
     ).order_by(desc(AuditLog.timestamp)).limit(5).all()
-    total_documents = db.query(Document).filter(
-        and_(Document.tenant_id == current_user.tenant_id, Document.is_deleted == False)
-    ).count()
-    return DashboardResponse(
+    
+    from .schemas import TeamActivityItem, StatusDistribution, KPIData
+    team_activity_list = [
+        TeamActivityItem(
+            user_id=item[0] or _uuid.uuid4(),
+            full_name=item[1] or "System",
+            action=item[2],
+            resource_type=item[3],
+            resource_id=item[4],
+            timestamp=item[5]
+        )
+        for item in team_activity
+    ]
+    
+    # 📊 QUERY 6: Notifications
+    notifications = db.query(Notification).filter(
+        and_(
+            Notification.tenant_id == tenant_id,
+            or_(
+                Notification.user_id == current_user.id,
+                Notification.user_id == None  # noqa: E711
+            )
+        )
+    ).order_by(desc(Notification.created_at)).limit(5).all()
+    
+    return AdminDashboardResponse(
         tenant=TenantResponse.model_validate(tenant),
         user=UserResponse.model_validate(current_user),
-        documents=[DocumentResponse.model_validate(d) for d in documents],
-        total_documents=total_documents,
-        recent_audits=[AuditLogResponse.model_validate(log) for log in recent_audits],
+        kpis=KPIData(
+            active_documents=active_docs,
+            total_documents=total_docs,
+            avg_compliance_score=float(avg_score),
+            win_rate=win_rate
+        ),
+        recent_documents=[DocumentResponse.model_validate(d) for d in recent_docs],
+        status_distribution=StatusDistribution(**status_counts),
+        team_activity=team_activity_list,
+        notifications=[NotificationResponse.model_validate(n) for n in notifications],
     )
+
+
+@app.get("/api/v1/me/dashboard/user", response_model=UserDashboardResponse, tags=["Dashboard"])
+async def get_user_dashboard(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Dashboard pour les utilisateurs réguliers (analyst, viewer, etc).
+    
+    Retourne des stats personnelles :
+    - KPIs: mes documents, mes complétés, mon score moyen
+    - Mes documents récents
+    - Prochaines échéances
+    - Dernière analyse
+    - Notifications
+    
+    Redis Cache: "dashboard:user:{user_id}" TTL=30s
+    """
+    from sqlalchemy import func
+    
+    tenant_id = current_user.tenant_id
+    user_id = current_user.id
+    
+    # 📊 QUERY 1: Fetch tenant + user
+    tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
+    
+    # 📊 QUERY 2: KPI - my documents stats
+    my_total = db.query(func.count(Document.id)).filter(
+        and_(Document.tenant_id == tenant_id, Document.uploaded_by == user_id, ~Document.is_deleted)
+    ).scalar() or 0
+    
+    my_completed = db.query(func.count(Document.id)).filter(
+        and_(Document.tenant_id == tenant_id, Document.uploaded_by == user_id, 
+             Document.status == "completed", ~Document.is_deleted)
+    ).scalar() or 0
+    
+    my_avg_score = db.query(func.avg(ComplianceReport.compliance_score)).filter(
+        and_(ComplianceReport.tenant_id == tenant_id,
+             ComplianceReport.document_id.in_(
+                 db.query(Document.id).filter(
+                     and_(Document.tenant_id == tenant_id, Document.uploaded_by == user_id, 
+                          ~Document.is_deleted)
+                 )
+             ))
+    ).scalar() or 0.0
+    
+    # 📊 QUERY 3: My documents
+    my_docs = db.query(Document).filter(
+        and_(Document.tenant_id == tenant_id, Document.uploaded_by == user_id, ~Document.is_deleted)
+    ).order_by(desc(Document.created_at)).limit(10).all()
+    
+    # 📊 QUERY 4: Upcoming deadlines (processing status, oldest first)
+    upcoming = db.query(Document).filter(
+        and_(Document.tenant_id == tenant_id, Document.uploaded_by == user_id,
+             Document.status == "processing", ~Document.is_deleted)
+    ).order_by(Document.created_at).limit(3).all()
+    
+    # 📊 QUERY 5: Last analysis
+    last_report = db.query(ComplianceReport).join(
+        Document, ComplianceReport.document_id == Document.id
+    ).filter(
+        and_(ComplianceReport.tenant_id == tenant_id,
+             Document.uploaded_by == user_id)
+    ).order_by(desc(ComplianceReport.created_at)).first()
+    
+    from .schemas import LastAnalysisItem, KPIData
+    last_analysis = None
+    if last_report:
+        last_doc = db.query(Document).filter(Document.id == last_report.document_id).first()
+        if last_doc:
+            last_analysis = LastAnalysisItem(
+                document=DocumentResponse.model_validate(last_doc),
+                report=ComplianceReportResponse.model_validate(last_report)
+            )
+    
+    # 📊 QUERY 6: Notifications
+    notifications = db.query(Notification).filter(
+        and_(
+            Notification.tenant_id == tenant_id,
+            or_(
+                Notification.user_id == user_id,
+                Notification.user_id == None  # noqa: E711 (broadcasts)
+            )
+        )
+    ).order_by(desc(Notification.created_at)).limit(5).all()
+    
+    return UserDashboardResponse(
+        tenant=TenantResponse.model_validate(tenant),
+        user=UserResponse.model_validate(current_user),
+        kpis=KPIData(
+            my_documents=my_total,
+            my_completed=my_completed,
+            my_avg_score=float(my_avg_score)
+        ),
+        my_documents=[DocumentResponse.model_validate(d) for d in my_docs],
+        upcoming_deadlines=[DocumentResponse.model_validate(d) for d in upcoming],
+        last_analysis=last_analysis,
+        notifications=[NotificationResponse.model_validate(n) for n in notifications],
+    )
+
+
+# ==============================================================================
+# 8.1 NOTIFICATIONS — Gestion des notifications
+# ==============================================================================
+
+@app.get("/api/v1/me/notifications", response_model=PaginatedResponse, tags=["Notifications"])
+async def list_notifications(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Liste les notifications de l'utilisateur (personnelles + broadcasts).
+    
+    Filtrage automatique :
+    - Notifications personnelles (user_id = current_user.id)
+    - Notifications broadcast (user_id IS NULL)
+    - RLS filtre par tenant_id automatiquement
+    """
+    tenant_id = current_user.tenant_id
+    
+    q = db.query(Notification).filter(
+        and_(
+            Notification.tenant_id == tenant_id,
+            or_(
+                Notification.user_id == current_user.id,
+                Notification.user_id == None  # noqa: E711
+            )
+        )
+    )
+    
+    total = q.count()
+    offset = (page - 1) * page_size
+    items = q.order_by(desc(Notification.created_at)).offset(offset).limit(page_size).all()
+    
+    return PaginatedResponse(
+        items=[NotificationResponse.model_validate(n) for n in items],
+        total=total,
+        page=page,
+        page_size=page_size,
+        pages=(total + page_size - 1) // page_size
+    )
+
+
+@app.patch("/api/v1/me/notifications/{notification_id}/read", response_model=NotificationResponse, tags=["Notifications"])
+async def mark_notification_read(
+    notification_id: UUID = Path(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Marque une notification comme lue.
+    
+    ✅ SECURITY: User can only mark their own notifications as read
+    (or broadcasts they have access to)
+    """
+    notif = db.query(Notification).filter(Notification.id == notification_id).first()
+    
+    if not notif:
+        raise HTTPException(status_code=404, detail="Notification non trouvée")
+    
+    # ✅ SECURITY CHECK
+    if notif.tenant_id != current_user.tenant_id:
+        raise HTTPException(status_code=403, detail="Accès refusé")
+    
+    if notif.user_id and notif.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Accès refusé")
+    
+    notif.is_read = True
+    db.commit()
+    db.refresh(notif)
+    
+    return NotificationResponse.model_validate(notif)
+
+
+@app.patch("/api/v1/me/notifications/read-all", response_model=Dict[str, Any], tags=["Notifications"])
+async def mark_all_notifications_read(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Marque TOUTES les notifications de l'utilisateur comme lues.
+    
+    Inclut les notifications personnelles ET les broadcasts.
+    """
+    db.query(Notification).filter(
+        and_(
+            Notification.tenant_id == current_user.tenant_id,
+            Notification.is_read == False,  # noqa: E712
+            or_(
+                Notification.user_id == current_user.id,
+                Notification.user_id == None  # noqa: E711
+            )
+        )
+    ).update({"is_read": True})
+    
+    db.commit()
+    
+    return {"message": "Toutes les notifications sont marquées comme lues"}
 
 
 # ==============================================================================

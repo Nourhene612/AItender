@@ -14,7 +14,7 @@
 # 5. Finalisation → status = READY (ou ERROR si erreur)
 
 from uuid import uuid4
-from sqlalchemy import Column, String, Integer, ForeignKey, Boolean, Text
+from sqlalchemy import Column, String, Integer, ForeignKey, Boolean, TIMESTAMP
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from .base import TenantModel  # ⚠️ TenantModel car chaque document appartient à un tenant
@@ -278,7 +278,27 @@ class Document(TenantModel):  # 🏗️ Hérite de TenantModel → aura tenant_i
         default=False,                      # 🟢 Par défaut = non supprimé
         comment="Soft-delete pattern (restorable)"
     )
-  
+    
+    purge_after = Column(
+        TIMESTAMP(timezone=True),
+        nullable=True,
+        comment="Datetime après lequel le fichier peut être purgé de MinIO (30j après soft-delete)"
+    )
+    # 📅 PURGE APRÈS :
+    # → Set to now + 30 days lors du soft-delete (is_deleted = true)
+    # → Permet une période d'audit/recovery de 30 jours
+    # → Après cette date, un job APScheduler supprimera le fichier de MinIO
+    # → NULL si le document n'est pas supprimé
+    
+    purged_at = Column(
+        TIMESTAMP(timezone=True),
+        nullable=True,
+        comment="Timestamp quand le fichier a été supprimé de MinIO (hard delete)"
+    )
+    # 🗑️ PURGÉ À :
+    # → Set par le job APScheduler après suppression MinIO
+    # → Permet de tracer quand le hard-delete a eu lieu
+    # → NULL avant la purge effective
     
     # ==========================================================================
     # 🔗 RELATIONSHIPS - Relations avec les autres tables

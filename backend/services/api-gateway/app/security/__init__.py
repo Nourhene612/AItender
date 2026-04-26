@@ -8,6 +8,7 @@ from .auth import (
     get_jwt_handler,
     create_access_token,
     create_refresh_token,
+    create_partial_token,
     verify_jwt_token,
 )
 
@@ -30,6 +31,7 @@ __all__ = [
     "get_jwt_handler",
     "create_access_token",
     "create_refresh_token",
+    "create_partial_token",
     "verify_jwt_token",
     # New unified key manager
     "KeyAlgorithm",

@@ -12,7 +12,7 @@
 # - Permissions stockées en JSONB pour flexibilité maximale
 
 from uuid import uuid4
-from sqlalchemy import Column, String, Text, Boolean, ForeignKey, UniqueConstraint, Index
+from sqlalchemy import Column, String, Text, Boolean, UniqueConstraint, Index
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from .base import TenantModel  

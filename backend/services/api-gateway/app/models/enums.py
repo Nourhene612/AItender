@@ -206,7 +206,7 @@ class LoginFailureReason(str, Enum):
 
 class AuditAction(str, Enum):
     """
-    Actions loggées dans l'audit trail
+    Actions loggées dans l'audit trail — noun.verb convention
     
     🎯 Utilisé dans : AuditLog.action
     
@@ -214,28 +214,63 @@ class AuditAction(str, Enum):
     → Conformité RGPD (traçabilité)
     → Investigation en cas d'incident
     → Analytique (qui utilise quoi ?)
+    
+    📝 Naming Convention: noun.verb (e.g., "user.created", "session.started")
     """
-    CREATE = "create"                   # ➕ Création d'une ressource
-                                        # → Nouveau user, document, rôle, etc.
     
-    READ = "read"                       # 👁️ Lecture/consultation d'une ressource
-                                        # → Affichage d'un document
-                                        # → Peut être verbeux (beaucoup de logs)
+    # ═══════════════════════════════════════════════════════════════════════
+    # 🔓 SESSION ACTIONS
+    # ═══════════════════════════════════════════════════════════════════════
+    SESSION_STARTED = "session.started"            # Login successful
+    SESSION_ENDED = "session.ended"                # Logout
+    SESSION_FAILED = "session.failed"              # Login failed
+    SESSION_REFRESHED = "session.refreshed"        # Token refresh
+    SESSION_SUSPICIOUS = "session.suspicious"      # Security alert (token theft, etc.)
     
-    UPDATE = "update"                   # ✏️ Modification d'une ressource
-                                        # → Changement de nom, mise à jour de permissions
+    # ═══════════════════════════════════════════════════════════════════════
+    # 📄 DOCUMENT ACTIONS
+    # ═══════════════════════════════════════════════════════════════════════
+    DOCUMENT_CREATED = "document.created"          # Document uploaded/created
+    DOCUMENT_UPDATED = "document.updated"          # Document metadata updated
+    DOCUMENT_DELETED = "document.deleted"          # Document deleted
+    DOCUMENT_DOWNLOADED = "document.downloaded"    # Document download link generated
     
-    DELETE = "delete"                   # 🗑️ Suppression d'une ressource
-                                        # → Important pour l'audit
+    # ═══════════════════════════════════════════════════════════════════════
+    # 👤 USER ACTIONS
+    # ═══════════════════════════════════════════════════════════════════════
+    USER_CREATED = "user.created"                  # New user created
+    USER_UPDATED = "user.updated"                  # User profile/settings updated
+    USER_DELETED = "user.deleted"                  # User deleted/deactivated
     
-    LOGIN = "login"                     # 🔓 Connexion réussie
-                                        # → Tracker les connexions pour sécurité
+    # ═══════════════════════════════════════════════════════════════════════
+    # 🎭 ROLE ACTIONS
+    # ═══════════════════════════════════════════════════════════════════════
+    ROLE_CREATED = "role.created"                  # New role created
+    ROLE_ASSIGNED = "role.assigned"                # Role assigned to user (especially admin roles)
     
-    LOGOUT = "logout"                   # 🔒 Déconnexion
-                                        # → Fin de session
+    # ═══════════════════════════════════════════════════════════════════════
+    # 🔐 2FA/TOTP ACTIONS
+    # ═══════════════════════════════════════════════════════════════════════
+    TOTP_ENABLED = "totp.enabled"                  # 2FA enabled (setup completed)
+    TOTP_VERIFIED = "totp.verified"                # 2FA code verification attempt
+    TOTP_DISABLED = "totp.disabled"                # 2FA disabled
     
-    LOGIN_FAILED = "login_failed"       # 🚫 Tentative de connexion échouée
-                                        # → Détection d'attaques
+    # ═══════════════════════════════════════════════════════════════════════
+    # 🔑 API KEY ACTIONS
+    # ═══════════════════════════════════════════════════════════════════════
+    API_KEY_CREATED = "api_key.created"            # New API key created
+    API_KEY_REVOKED = "api_key.revoked"            # API key revoked
+    
+    # ═══════════════════════════════════════════════════════════════════════
+    # 📦 LEGACY (for backward compatibility, deprecated)
+    # ═══════════════════════════════════════════════════════════════════════
+    CREATE = "create"                              # ⚠️ DEPRECATED: use resource.created instead
+    READ = "read"                                  # ⚠️ DEPRECATED: use resource.downloaded instead
+    UPDATE = "update"                              # ⚠️ DEPRECATED: use resource.updated instead
+    DELETE = "delete"                              # ⚠️ DEPRECATED: use resource.deleted instead
+    LOGIN = "login"                                # ⚠️ DEPRECATED: use session.started instead
+    LOGOUT = "logout"                              # ⚠️ DEPRECATED: use session.ended instead
+    LOGIN_FAILED = "login_failed"                  # ⚠️ DEPRECATED: use session.failed instead
 
 
 # 💻 USAGE DANS LE CODE :

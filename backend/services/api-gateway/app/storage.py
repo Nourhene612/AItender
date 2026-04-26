@@ -22,7 +22,7 @@
 import os                    # Pour lire les variables d'environnement (configuration)
 import uuid                  # Pour générer des identifiants uniques (éviter les conflits)
 from datetime import datetime, timedelta, timezone  # Pour gérer les dates et les durées d'expiration
-from typing import Optional, BinaryIO     # Pour le typage (meilleure lisibilité du code)
+from typing import BinaryIO     # Pour le typage (meilleure lisibilité du code)
 from minio import Minio      # La bibliothèque cliente pour communiquer avec MinIO
 from minio.error import S3Error  # Les erreurs spécifiques à MinIO/S3
 import logging               # Pour écrire des logs (utile pour debugging)
@@ -47,10 +47,15 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 
 MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "localhost:9000")      # Adresse du serveur MinIO
-MINIO_ACCESS_KEY = os.getenv("MINIO_ROOT_USER", "minio")            # Nom d'utilisateur MinIO  
-MINIO_SECRET_KEY = os.getenv("MINIO_ROOT_PASSWORD", "minio123")      # Mot de passe MinIO
+MINIO_ACCESS_KEY = os.getenv("MINIO_ROOT_USER", "")            # Nom d'utilisateur MinIO  
+MINIO_SECRET_KEY = os.getenv("MINIO_ROOT_PASSWORD", "")      # Mot de passe MinIO
 MINIO_BUCKET_NAME = os.getenv("MINIO_BUCKET_NAME", "tenderai-documents")  # "Dossier" principal
 MINIO_SECURE = os.getenv("MINIO_SECURE", "false").lower() == "true" # HTTPS ou HTTP (false = HTTP)
+
+if not MINIO_ACCESS_KEY or not MINIO_SECRET_KEY:
+    raise RuntimeError(
+        "MINIO_ROOT_USER and MINIO_ROOT_PASSWORD must be set."
+    )
 
 class MinIOClient:
     """
@@ -158,8 +163,8 @@ class MinIOClient:
             file_uuid = str(uuid.uuid4())
             now = datetime.now(timezone.utc)
             
-            # Structure : tenant_id/year/month/uuid_filename
-            object_name = f"{tenant_id}/{now.year}/{now.month:02d}/{file_uuid}_{filename}"
+            # Structure : raw/tenant_id/year/month/uuid.pdf
+            object_name = f"raw/{tenant_id}/{now.year}/{now.month:02d}/{file_uuid}.pdf"
             
             # Obtenir la taille du fichier
             file_data.seek(0, 2)  # Aller à la fin
@@ -219,6 +224,80 @@ class MinIOClient:
         except S3Error as e:
             logger.error(f"❌ Erreur suppression: {e}")
             raise
+    
+    def upload_logo(
+        self,
+        file_data: BinaryIO,
+        filename: str,
+        content_type: str,
+        tenant_id: str,
+    ) -> dict:
+        """
+        Upload tenant logo to MinIO.
+        
+        Structure: logos/{tenant_id}/logo.{ext}
+        Validates: image MIME types only, max 2MB
+        
+        Raises ValueError if invalid file type or size > 2MB
+        
+        Returns:
+            {
+                "storage_path": "logos/tenant-uuid/logo.png",
+                "file_size": 45678,
+                "mime_type": "image/png",
+                "bucket": "tenderai-documents"
+            }
+        """
+        try:
+            # Allowed image MIME types
+            ALLOWED_TYPES = {"image/png", "image/jpeg", "image/webp", "image/svg+xml"}
+            if content_type not in ALLOWED_TYPES:
+                raise ValueError(
+                    f"Invalid MIME type '{content_type}'. Allowed: {', '.join(ALLOWED_TYPES)}"
+                )
+            
+            # Get file size
+            file_data.seek(0, 2)  # Seek to end
+            file_size = file_data.tell()
+            file_data.seek(0)  # Seek to start
+            
+            # Check max size (2MB)
+            MAX_SIZE = 2 * 1024 * 1024  # 2 MB
+            if file_size > MAX_SIZE:
+                raise ValueError(f"Logo file too large. Max size: 2MB, Got: {file_size // (1024*1024)}MB")
+            
+            # Extract file extension
+            ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else 'png'
+            if ext not in {'png', 'jpg', 'jpeg', 'webp', 'svg'}:
+                ext = 'png'  # Default to png if unknown
+            
+            # Build object name
+            object_name = f"logos/{tenant_id}/logo.{ext}"
+            
+            # Upload to MinIO
+            self.client.put_object(
+                bucket_name=self.bucket_name,
+                object_name=object_name,
+                data=file_data,
+                length=file_size,
+                content_type=content_type,
+            )
+            
+            logger.info(f"✅ Logo uploaded: {object_name} ({file_size} bytes)")
+            
+            return {
+                "storage_path": object_name,
+                "file_size": file_size,
+                "mime_type": content_type,
+                "bucket": self.bucket_name,
+            }
+            
+        except ValueError as e:
+            logger.error(f"❌ Logo validation error: {e}")
+            raise
+        except S3Error as e:
+            logger.error(f"❌ MinIO error during logo upload: {e}")
+            raise Exception(f"Error uploading logo: {str(e)}")
 
 
 # Instance singleton

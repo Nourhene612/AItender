@@ -14,11 +14,12 @@
 # ==============================================================================
 
 import logging
+import hmac
 from fastapi import APIRouter, HTTPException, status, Header, Depends
 from typing import Optional
 import os
 
-from ..security.auth.key_manager import get_key_manager, check_and_rotate_keys
+from ..security.auth.key_manager import check_and_rotate_keys
 
 logger = logging.getLogger(__name__)
 
@@ -43,9 +44,11 @@ def verify_scheduler_secret(x_scheduler_secret: Optional[str] = Header(None)) ->
             detail="Scheduler secret not configured on server"
         )
     
-    # Vérifier le header
-    if not x_scheduler_secret or x_scheduler_secret != expected_secret:
-        logger.warning(f"❌ Tentative d'authentification du scheduler échouée")
+    # Vérifier le header avec comparaison constant-time (protection contre timing attacks)
+    if not x_scheduler_secret or not hmac.compare_digest(
+        x_scheduler_secret.encode(), expected_secret.encode()
+    ):
+        logger.warning("❌ Tentative d'authentification du scheduler échouée")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid or missing scheduler secret"

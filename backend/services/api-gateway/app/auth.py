@@ -16,11 +16,10 @@
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
-from uuid import uuid4, UUID
+from uuid import UUID
 
 from fastapi import Depends, HTTPException, status,Request
 from fastapi.security import OAuth2PasswordBearer
-import jwt
 from jwt.exceptions import InvalidTokenError as JWTError
 from sqlalchemy.orm import Session
 from sqlalchemy import and_
@@ -69,6 +68,14 @@ def _load_or_generate_keys() -> tuple[str, str]:
         # Remplacer les \n échappés par des vraies newlines
         private_key_env = private_key_env.replace("\\n", "\n")
         public_key_env = public_key_env.replace("\\n", "\n")
+        
+        # Fallback: accept raw base64 values without PEM headers
+        if "BEGIN" not in private_key_env and private_key_env:
+            private_key_env = f"-----BEGIN PRIVATE KEY-----\n{private_key_env}\n-----END PRIVATE KEY-----"
+        
+        if "BEGIN" not in public_key_env and public_key_env:
+            public_key_env = f"-----BEGIN PUBLIC KEY-----\n{public_key_env}\n-----END PUBLIC KEY-----"
+        
         return private_key_env, public_key_env
     
     # ⚠️ Les clés manquent → générer une nouvelle paire
@@ -571,9 +578,7 @@ async def get_current_user(
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
-        # ✅ FIX BUG #4 : Définir le contexte tenant IMMÉDIATEMENT
-        # AVANT de requêter la DB (où RLS filter par app.current_tenant)
-        # Sinon la requête User.filter(User.id == user_uuid) retourne rien à cause de RLS.
+        
         if tenant_id:
             set_tenant_context(db, UUID(tenant_id) if isinstance(tenant_id, str) else tenant_id)
 
@@ -618,6 +623,8 @@ async def get_current_user(
 
     # ✅ Tout va bien → on retourne l'utilisateur à l'endpoint
     # L'endpoint peut maintenant utiliser current_user.tenant_id pour RLS
+    # NOTE: email_verified check is now done at individual endpoint level (e.g., 2FA setup)
+    # to allow profile access before email verification
     return user
 
 
@@ -640,6 +647,9 @@ async def get_current_admin(
         raise HTTPException(status_code=403, detail="Aucun rôle assigné")
 
     from .models import Role
+    import logging
+    logger = logging.getLogger(__name__)
+    
     role = db.query(Role).filter(Role.id == current_user.role_id).first()
     if not role:
         raise HTTPException(status_code=403, detail="Rôle introuvable")
@@ -648,13 +658,26 @@ async def get_current_admin(
     # Un utilisateur est admin si :
     # - Son rôle système s'appelle "admin", "superadmin", "system_admin", ou "tenant_admin"
     # - Ou ses permissions contiennent {"*": "*"} ou {"admin": "all"}
+    
+    # Gérer le cas où permissions est une liste au lieu d'un dictionnaire
+    if isinstance(permissions, list):
+        permissions = {}
+    
+    # Log pour debugging
+    logger.warning(f"[ADMIN CHECK] user={current_user.email}, role_name={role.name}, is_system={role.is_system}, permissions={permissions}")
+    
+    # Logique plus flexible pour vérifier admin
     is_admin = (
-        (role.is_system and role.name in ["admin", "superadmin", "system_admin", "tenant_admin"]) or
+        (role.is_system and role.name.lower() in ["admin", "superadmin", "system_admin", "tenant_admin"]) or
+        (not role.is_system and role.name.lower() in ["admin", "superadmin"]) or  # Permettre les rôles admin non-système aussi
         permissions.get("*") == "*" or
         permissions.get("admin") == "all"
     )
+    
+    logger.warning(f"[ADMIN RESULT] user={current_user.email}, is_admin={is_admin}")
 
     if not is_admin:
+        logger.warning(f"[ADMIN DENIED] user={current_user.email} with role {role.name}")
         raise HTTPException(status_code=403, detail="Rôle admin requis")
 
     return current_user

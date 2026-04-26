@@ -1,10 +1,6 @@
 # ==============================================================================
 # SCHEMAS.PY — Validation des données entrantes et sortantes
 # ==============================================================================
-#
-# 🎯 CE FICHIER RÉPOND À : "Quelles données sont acceptées, et sous quelle forme ?"
-#
-# 📖 C'EST QUOI UN SCHEMA PYDANTIC ?
 # ------------------------------------
 # Un "schema" est un modèle qui décrit la FORME attendue des données.
 # Pydantic les utilise pour valider automatiquement les données avant
@@ -45,10 +41,11 @@
 #
 # ==============================================================================
 
-from pydantic import BaseModel, Field, EmailStr
+from pydantic import BaseModel, Field, EmailStr, field_validator
 from datetime import datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Union
 from uuid import UUID
+import re
 
 
 # ==============================================================================
@@ -71,6 +68,14 @@ class TenantCreate(BaseModel):
         pattern="^(free|starter|professional|enterprise)$",
         description="Plan tarifaire. Doit être exactement l'un de ces 4 mots."
     )
+    # Fields for 4-step registration wizard
+    sector: Optional[str] = None
+    org_size: Optional[str] = None
+    country: Optional[str] = Field(default="TN", max_length=2)
+    portals: Optional[List[str]] = None
+    plan: Optional[str] = None
+    billing: Optional[str] = Field(default="annual")
+    trial_ends_at: Optional[datetime] = None
 
 
 class TenantUpdate(BaseModel):
@@ -140,7 +145,7 @@ class RoleResponse(BaseModel):
     tenant_id: UUID
     name: str
     description: Optional[str]
-    permissions: Dict[str, Any]
+    permissions: Union[Dict[str, Any], List[str]]  # Accepte dictionnaire ou liste de permissions
     is_system: bool  # True = rôle créé par le système (immuable). False = créé par l'admin.
     created_at: datetime
     updated_at: datetime
@@ -301,6 +306,144 @@ class RefreshRequest(BaseModel):
     refresh_token: str
 
 
+# ==============================================================================
+# 🔐 PASSWORD RESET (Recovery Flow)
+# ==============================================================================
+
+class PasswordResetRequest(BaseModel):
+    """
+    Request pour POST /api/v1/auth/password-reset/request
+    
+    🎯 No user enumeration:
+    - Endpoint toujours retourne 200 OK (même si email inexistant)
+    - Email est envoyé seulement si l'email existe
+    - Attaquant ne peut pas deviner les utilisateurs par pattern
+    
+    Pattern: "Nous t'avons envoyé un lien de réinitialisation par email"
+    """
+    email: EmailStr = Field(
+        ...,
+        description="Email de l'utilisateur (si existe, un lien sera envoyé)"
+    )
+
+
+class PasswordResetConfirm(BaseModel):
+    """
+    Request pour POST /api/v1/auth/password-reset/confirm
+    
+    🎯 Token lifecycle:
+    - Redis key: f"pwd_reset:{token}"
+    - TTL: 1 heure
+    - Contient: user_id
+    - Validation: Token trouvé + pas expiré + pas révoqué
+    
+    🎯 Nouveau mot de passe:
+    - Min 8 caractères
+    - Sera hashé via Argon2id (voir SecurePasswordManager)
+    """
+    token: str = Field(
+        ...,
+        min_length=10,
+        description="Token de réinitialisation depuis l'email"
+    )
+    password: str = Field(
+        ...,
+        min_length=8,
+        description="Nouveau mot de passe (min 8 caractères)"
+    )
+
+
+class PasswordResetResponse(BaseModel):
+    """
+    Response pour POST /api/v1/auth/password-reset/confirm
+    """
+    status: str = Field(..., description="always 'success'")
+    message: str = Field(..., description="Password updated successfully")
+
+
+# ==============================================================================
+# 👥 USER INVITATION (P0 feature)
+# ==============================================================================
+
+class UserInvitationRequest(BaseModel):
+    """
+    Request pour POST /api/v1/admin/users/invite
+    
+    🎯 Admin/Superadmin can invite new users to their organization
+    
+    🎯 Token lifecycle:
+    - Redis key: f"invite:{token}"
+    - TTL: 7 days
+    - Contient: inviter_id|recipient_email|role|timestamp
+    """
+    email: EmailStr = Field(
+        ...,
+        description="Email de l'utilisateur à inviter"
+    )
+    role: str = Field(
+        default="user",
+        description="Role for the new user (user/analyst/admin)"
+    )
+
+
+class AcceptInvitationRequest(BaseModel):
+    """
+    Request pour POST /api/v1/auth/invite/accept
+    
+    Nouvel utilisateur accepte l'invitation et crée son compte
+    
+    Validation du mot de passe :
+        - Minimum 12 caractères
+        - Au moins 1 majuscule
+        - Au moins 1 chiffre
+        - Au moins 1 caractère spécial
+    """
+    token: str = Field(
+        ...,
+        min_length=10,
+        description="Token d'invitation depuis l'email"
+    )
+    full_name: str = Field(
+        ...,
+        min_length=1,
+        max_length=255,
+        description="Full name of the new user"
+    )
+    password: str = Field(
+        ...,
+        min_length=12,
+        max_length=128,
+        description="Mot de passe (min 12 chars, 1 majuscule, 1 chiffre, 1 caractère spécial)"
+    )
+    
+    @field_validator('password')
+    def validate_password(cls, v):
+        """
+        Valide que le mot de passe respecte les critères de sécurité :
+        - 12+ caractères
+        - 1+ majuscule
+        - 1+ chiffre
+        - 1+ caractère spécial
+        """
+        if len(v) < 12:
+            raise ValueError('Le mot de passe doit faire au moins 12 caractères')
+        if not re.search(r'[A-Z]', v):
+            raise ValueError('Le mot de passe doit contenir au moins une majuscule')
+        if not re.search(r'[0-9]', v):
+            raise ValueError('Le mot de passe doit contenir au moins un chiffre')
+        if not re.search(r'[^A-Za-z0-9]', v):
+            raise ValueError('Le mot de passe doit contenir au moins un caractère spécial')
+        return v
+
+
+class AcceptInvitationResponse(BaseModel):
+    """
+    Response pour POST /api/v1/auth/invite/accept
+    """
+    status: str = Field(..., description="always 'success'")
+    message: str = Field(..., description="Account created successfully")
+
+
 class AuthSessionCreate(BaseModel):
     """Métadonnées optionnelles lors du login (pour l'audit de sécurité)."""
     user_agent: Optional[str] = None   # Ex: "Mozilla/5.0 (Windows NT...)"
@@ -375,7 +518,6 @@ class DocumentResponse(BaseModel):
     id: UUID
     tenant_id: UUID      # Inclus pour le frontend (affichage du badge RLS)
     filename: str
-    storage_path: str
     file_size: Optional[int]
     mime_type: Optional[str]
     language: Optional[str]
@@ -386,6 +528,7 @@ class DocumentResponse(BaseModel):
     is_deleted: bool
     created_at: datetime
     updated_at: datetime
+    download_url: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -433,6 +576,29 @@ class DocumentStatsResponse(BaseModel):
 
 
 # ==============================================================================
+# ✅ COMPLIANCE REPORT
+# ==============================================================================
+
+class ComplianceReportResponse(BaseModel):
+    """
+    Rapport de conformité générée automatiquement lors de l'analyse d'un document.
+    
+    Retourné par : dashboard endpoints
+    """
+    id: UUID = Field(..., description="Compliance report ID")
+    tenant_id: UUID = Field(..., description="Tenant propriétaire")
+    document_id: UUID = Field(..., description="Document analysé")
+    compliance_score: Optional[float] = Field(None,description="Score 0-100")
+    status: str = Field(default="pending", description="pending, completed, or error")
+    summary: Optional[Dict[str, Any]] = Field(None, description="Résumé du rapport")
+    findings: Optional[List[str]] = Field(None, description="Conclusion de l'analyse")
+    created_at: datetime = Field(..., description="Création du rapport")
+    
+    class Config:
+        from_attributes = True
+
+
+# ==============================================================================
 # 📝 AUDIT LOG (Journal immuable)
 # ==============================================================================
 
@@ -446,6 +612,10 @@ class AuditLogResponse(BaseModel):
     de détecter toute tentative de falsification rétroactive.
 
     Utile pour répondre à : "Qui a supprimé ce document le 14 février ?"
+    
+    📝 CHAMPS JOINTS (depuis users) :
+    - user_email : email de l'utilisateur (NULL si action système/scheduler)
+    - user_name : "{first_name} {last_name}" (NULL si action système)
     """
     id: int
     tenant_id: UUID
@@ -462,6 +632,9 @@ class AuditLogResponse(BaseModel):
     timestamp: datetime
     hash: Optional[str] = None         # SHA256 de ce log + hash précédent
     previous_hash: Optional[str] = None  # Hash du log précédent (chaîne d'intégrité)
+    # Champs joints (depuis users table)
+    user_email: Optional[str] = None      # email de l'utilisateur (NULL si système)
+    user_name: Optional[str] = None       # "{first_name} {last_name}" (NULL si système)
 
     class Config:
         from_attributes = True
@@ -497,7 +670,118 @@ class DashboardResponse(BaseModel):
 
 
 # ==============================================================================
-# 🛠️  UTILITAIRES
+# � NOTIFICATIONS
+# ==============================================================================
+
+class NotificationResponse(BaseModel):
+    """
+    Notification envoyée à un utilisateur ou au tenant entier.
+    
+    Utilisée par : GET /api/v1/me/notifications, GET /api/v1/me/dashboard/*
+    """
+    id: UUID = Field(..., description="Notification ID")
+    tenant_id: UUID = Field(..., description="Tenant propriétaire")
+    user_id: Optional[UUID] = Field(None, description="User destinataire (NULL = broadcast)")
+    type: str = Field(..., description="Type: urgent, info, success")
+    message: str = Field(..., description="Texte du message")
+    is_read: bool = Field(default=False, description="A été lue?")
+    created_at: datetime = Field(..., description="Timestamp création")
+    
+    class Config:
+        from_attributes = True
+
+
+class NotificationUpdate(BaseModel):
+    """
+    Données pour marquer une notification comme lue.
+    Utilisée par : PATCH /api/v1/me/notifications/{id}/read
+    """
+    is_read: bool = Field(default=True, description="Marquer comme lue?")
+
+
+# ==============================================================================
+# 📊 ENRICHED DASHBOARD RESPONSES
+# ==============================================================================
+
+class KPIData(BaseModel):
+    """KPI metrics for dashboard (admin or user view)."""
+    # Admin KPIs
+    active_documents: Optional[int] = Field(None, description="Documents en cours de traitement")
+    avg_compliance_score: Optional[float] = Field(None, description="Score moyen de conformité")
+    total_documents: Optional[int] = Field(None, description="Total des documents")
+    win_rate: Optional[float] = Field(None, description="Taux de succès (%)")
+    # User KPIs
+    my_documents: Optional[int] = Field(None, description="Mes documents (user view)")
+    my_completed: Optional[int] = Field(None, description="Mes documents complétés (user view)")
+    my_avg_score: Optional[float] = Field(None, description="Mon score moyen de conformité (user view)")
+
+
+class StatusDistribution(BaseModel):
+    """Distribution des statuts de documents."""
+    pending: int = Field(default=0, description="En attente")
+    processing: int = Field(default=0, description="En cours")
+    completed: int = Field(default=0, description="Complétés")
+    failed: int = Field(default=0, description="Échoués")
+
+
+class TeamActivityItem(BaseModel):
+    """Activité d'un membre de l'équipe."""
+    user_id: UUID = Field(..., description="ID de l'utilisateur")
+    full_name: str = Field(..., description="Nom complet")
+    action: str = Field(..., description="Action effectuée")
+    resource_type: str = Field(..., description="Type de ressource")
+    resource_id: Optional[UUID] = Field(None, description="ID de la ressource")
+    timestamp: datetime = Field(..., description="Quand?")
+
+
+class LastAnalysisItem(BaseModel):
+    """Last compliance analysis result (user dashboard)."""
+    document: DocumentResponse = Field(..., description="Document analysé")
+    report: "ComplianceReportResponse" = Field(..., description="Rapport de conformité")
+
+
+class AdminDashboardResponse(BaseModel):
+    """
+    Dashboard pour les administrateurs (tenant_admin role).
+    
+    Contient des stats agrégées du tenant entier.
+    Utilisée par : GET /api/v1/me/dashboard/admin
+    """
+    tenant: TenantResponse = Field(..., description="Infos du tenant")
+    user: UserResponse = Field(..., description="Profil utilisateur")
+    
+    kpis: KPIData = Field(..., description="KPIs tenant-wide")
+    recent_documents: List[DocumentResponse] = Field(..., description="5 derniers documents")
+    status_distribution: StatusDistribution = Field(..., description="Distribution des statuts")
+    team_activity: List[TeamActivityItem] = Field(..., description="5 dernières actions")
+    notifications: List[NotificationResponse] = Field(..., description="5 dernières notifications")
+    
+    class Config:
+        from_attributes = True
+
+
+class UserDashboardResponse(BaseModel):
+    """
+    Dashboard pour les utilisateurs réguliers (analyst, viewer, etc).
+    
+    Contient des stats personnelles de l'utilisateur.
+    Utilisée par : GET /api/v1/me/dashboard/user
+    """
+    tenant: TenantResponse = Field(..., description="Infos du tenant")
+    user: UserResponse = Field(..., description="Profil utilisateur")
+    
+    kpis: KPIData = Field(..., description="KPIs personnels")
+    my_documents: List[DocumentResponse] = Field(..., description="Mes 10 derniers documents")
+    upcoming_deadlines: List[DocumentResponse] = Field(..., description="3 prochaines échéances")
+    last_analysis: Optional[LastAnalysisItem] = Field(None, description="Dernière analyse")
+    notifications: List[NotificationResponse] = Field(..., description="5 dernières notifications")
+    
+    class Config:
+        from_attributes = True
+
+
+# ==============================================================================
+# �🛠️  UTILITAIRES
 # ==============================================================================
 
 class ErrorResponse(BaseModel):
@@ -541,5 +825,91 @@ class PaginatedResponse(BaseModel):
     page: int
     page_size: int
     pages: int
+
+
+# ==============================================================================
+# 📋 REGISTRATION (4-Step Wizard)
+# ==============================================================================
+
+class RegisterRequest(BaseModel):
+    """
+    Payload envoyé par le frontend lors de l'inscription (Step 4: confirmation).
+
+    Ce schema fusionne les données des 4 étapes :
+    - Step 1: Account (first_name, last_name, email, password)
+    - Step 2: Organization (org_name, sector, country, org_size, portals)
+    - Step 3: Plan (plan, billing)
+    - Step 4: Confirmation (envoi du formulaire)
+
+    📖 VALIDATION (effectuée par le frontend + le backend) :
+        - first_name, last_name : 2-100 chars, pas vides
+        - email : EmailStr valide, pas de @gmail.com/@yahoo.fr
+        - password : 12-128 chars, ≥1 majuscule, ≥1 minuscule, ≥1 digit, ≥1 spécial
+        - org_name : 2-200 chars
+        - sector : string (ex: "Energie", "Telecom", "Construction")
+        - country : 2 chars ISO (ex: "TN", "DZ", "MA")
+        - org_size : enum ("small", "medium", "large", "enterprise")
+        - portals : list[str], min 1 item (ex: ["TUNEPS", "SOENEWS"])
+        - plan : enum ("Fondements", "Avancée", "Entreprise")
+        - billing : enum ("monthly", "annual"), default "annual"
+    """
+    first_name: str = Field(..., min_length=2, max_length=100,
+                            description="Prénom de l'utilisateur")
+    last_name: str = Field(..., min_length=2, max_length=100,
+                           description="Nom de famille")
+    email: EmailStr = Field(..., description="Email unique (pas gmail/yahoo)")
+    password: str = Field(..., min_length=12, max_length=128,
+                          description="Mot de passe (min 12 chars, spécial required)")
+
+    org_name: str = Field(..., min_length=2, max_length=200,
+                          description="Nom de l'organisation")
+    sector: str = Field(..., description="Secteur d'activité (ex: 'Energie')")
+    country: str = Field(default="TN", max_length=2,
+                        description="Code ISO (ex: 'TN' pour Tunisie)")
+    org_size: str = Field(..., description="Taille org: 'small', 'medium', 'large', 'enterprise'")
+    portals: List[str] = Field(..., min_items=1,
+                              description="Portals sélectionnés (ex: ['TUNEPS', 'SOENEWS'])")
+    plan: str = Field(..., description="Plan: 'Fondements', 'Avancée', 'Entreprise'")
+    billing: str = Field(default="annual", description="Facturation: 'monthly' ou 'annual'")
+
+
+class RegisterResponse(BaseModel):
+    """
+    Réponse du backend après inscription réussie.
+
+    Retournée par POST /api/v1/auth/register (201 Created).
+
+    🚀 NOUVEAU FLUX (email verification + 2FA) :
+    1. Frontend reçoit RegisterResponse avec email_verified = false
+    2. Frontend NE doit PAS utiliser access_token/refresh_token
+    3. Frontend redirige vers /register/verify-email?email=...
+    4. User clique lien dans email → frontend appelle GET /api/v1/auth/verify-email?token=xxx
+    5. Backend valide token, set email_verified = true, retourne setup-2fa redirect URL
+    6. Frontend redirige vers /register/setup-2fa
+    7. User valide code TOTP → frontend appelle POST /api/v1/auth/2fa/verify
+    8. Success → frontend utilise tokens pour accéder à /dashboard
+
+    ✅ SÉCURITÉ :
+        - password n'est JAMAIS retourné
+        - Tokens retournés mais ne sont valides que si email verified + 2FA setup
+        - tenant_id inclus pour validation du frontend
+        - trial_ends_at calculé côté backend (14 jours)
+        - email_verified flag indique état verification
+    """
+    access_token: str = Field(..., description="JWT court terme (15 min) — valide que si email_verified=true ET 2FA setup")
+    refresh_token: str = Field(..., description="JWT long terme (7 jours) — valide que si email_verified=true ET 2FA setup")
+    token_type: str = Field(default="bearer", description="Toujours 'bearer'")
+    expires_in: int = Field(default=900, description="Validité access_token en secondes (15 min)")
+
+    user_id: UUID = Field(..., description="ID du nouvel utilisateur")
+    tenant_id: UUID = Field(..., description="ID du nouvel tenant")
+    email: str = Field(..., description="Email confirmé")
+    tenant_name: str = Field(..., description="Nom du tenant créé")
+    trial_ends_at: datetime = Field(..., description="Date fin essai (14 jours)")
+    
+    email_verified: bool = Field(default=False, description="Email vérifié via lien confirmation (TTL 24h)")
+
+    class Config:
+        from_attributes = True
 
 

@@ -27,12 +27,12 @@
 # ==============================================================================
 
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Request, status
 from sqlalchemy import and_, cast, String
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from ..models.login_attempt import LoginAttempt
@@ -43,6 +43,47 @@ logger = logging.getLogger(__name__)
 MAX_ATTEMPTS_PER_IP = 5       # Max tentatives par IP par fenêtre
 MAX_ATTEMPTS_PER_EMAIL = 10   # Max tentatives par email par fenêtre
 WINDOW_MINUTES = 1            # Durée de la fenêtre en minutes
+
+
+def get_client_ip(request: Optional[Request]) -> str:
+    """
+    Extract real client IP address, validating X-Forwarded-For header.
+    
+    📖 SECURITY FIX:
+    The X-Forwarded-For header is attacker-controlled (can be spoofed).
+    Only trust it if the direct connection is from a trusted proxy.
+    
+    Args:
+        request: FastAPI Request object (can be None)
+    
+    Returns:
+        Real client IP address as string, or "unknown" if cannot be determined
+        
+    Security Logic:
+        1. If request is None → return "unknown"
+        2. If request.client is None → return "unknown"
+        3. Read TRUSTED_PROXIES from environment (comma-separated IPs)
+        4. If request.client.host is in TRUSTED_PROXIES:
+           → Trust X-Forwarded-For header and return first IP
+        5. Otherwise:
+           → Return request.client.host directly (direct connection, no proxy)
+    """
+    if not request or not request.client:
+        return "unknown"
+    
+    # Get trusted proxy IPs from environment
+    trusted_proxies_env = os.getenv("TRUSTED_PROXIES", "127.0.0.1,::1")
+    trusted_proxies = [ip.strip() for ip in trusted_proxies_env.split(",")]
+    
+    direct_ip = request.client.host
+    
+    # Only trust X-Forwarded-For if request came from a trusted proxy
+    if direct_ip in trusted_proxies:
+        forwarded_for = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        if forwarded_for:
+            return forwarded_for
+    
+    return direct_ip
 
 
 def check_rate_limit(
@@ -105,14 +146,10 @@ def check_rate_limit(
             )
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail={
-                    "error": "rate_limit_exceeded",
-                    "message": (
-                        f"Trop de tentatives de connexion depuis votre adresse IP. "
-                        f"Réessayez dans {window_minutes} minute(s)."
-                    ),
-                    "retry_after_seconds": window_minutes * 60,
-                },
+                detail=(
+                    f"Trop de tentatives de connexion depuis votre adresse IP. "
+                    f"Réessayez dans {window_minutes} minute(s)."
+                ),
                 # Header standard HTTP pour indiquer quand réessayer
                 headers={"Retry-After": str(window_minutes * 60)},
             )
@@ -138,14 +175,10 @@ def check_rate_limit(
         )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={
-                "error": "rate_limit_exceeded",
-                "message": (
-                    f"Trop de tentatives de connexion sur ce compte. "
-                    f"Réessayez dans {window_minutes} minute(s)."
-                ),
-                "retry_after_seconds": window_minutes * 60,
-            },
+            detail=(
+                f"Trop de tentatives de connexion sur ce compte. "
+                f"Réessayez dans {window_minutes} minute(s)."
+            ),
             headers={"Retry-After": str(window_minutes * 60)},
         )
 

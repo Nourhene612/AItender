@@ -11,7 +11,6 @@
 import hashlib
 import json
 from typing import Optional, Dict, Any
-from uuid import UUID
 from sqlalchemy.orm import Session
 from app.models import AuditLog
 
@@ -32,13 +31,10 @@ def compute_audit_hash(entry: Dict[str, Any], previous_hash: Optional[str]) -> s
     Returns:
         str: Le hash SHA-256 en hexadécimal (64 caractères)
     """
-    # Convertir le dict en JSON canonique (clés triées, values sérialisées)
     content = json.dumps(entry, sort_keys=True, default=str)
     
-    # Ajouter le hash précédent pour créer la chaîne
     content += (previous_hash or "")
     
-    # Calculer le SHA-256
     return hashlib.sha256(content.encode()).hexdigest()
 
 

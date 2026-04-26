@@ -6,7 +6,7 @@ from sqlalchemy.dialects.postgresql import UUID, INET
 
 # revision identifiers, used by Alembic.
 revision = '0002_add_auth_security_tables'
-down_revision = '0001'  # Fixed: matches actual revision ID from 0001_init_multitenant_rls.py
+down_revision = '0001'  
 branch_labels = None
 depends_on = None
 

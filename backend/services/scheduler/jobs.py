@@ -105,7 +105,12 @@ class SessionCleanupJob:
             scheduler_secret: Secret pour l'endpoint privé
         """
         self.api_gateway_url = api_gateway_url
-        self.scheduler_secret = scheduler_secret or "scheduler-dev-secret-change-in-production"
+        if not scheduler_secret:
+            raise ValueError(
+                "SCHEDULER_SECRET is required and must be set in environment variables. "
+                "No fallback secret allowed."
+            )
+        self.scheduler_secret = scheduler_secret
     
     def run(self) -> None:
         """
@@ -196,6 +201,130 @@ def run_session_cleanup_job() -> None:
     À utiliser comme func= dans scheduler.add_job()
     """
     job = SessionCleanupJob(
+        api_gateway_url=settings.API_GATEWAY_URL,
+        scheduler_secret=settings.SCHEDULER_SECRET
+    )
+    job.run()
+
+
+# ==============================================================================
+# EMAIL PROCESSING JOB
+# ==============================================================================
+
+class EmailProcessJob:
+    """
+    Job de traitement des emails en attente via SMTP.
+    
+    Appelé par APScheduler toutes les 30 secondes.
+    Lance un appel HTTP à l'api-gateway pour traiter les emails pending.
+    
+    🎯 Architecture :
+    1. API Gateway traite max 50 emails par run
+    2. SMTP envoie chaque email via smtplib
+    3. Succès → status='sent', sent_at=now()
+    4. Échec (attempts < 3) → next_retry_at = now() + backoff
+    5. Échec (attempts >= 3) → status='failed', archivé
+    6. Retour: { "processed": N, "sent": N, "failed": N, "retried": N }
+    """
+    
+    def __init__(self, api_gateway_url: str, scheduler_secret: Optional[str] = None):
+        """
+        Args:
+            api_gateway_url: URL de base de l'API Gateway
+            scheduler_secret: Secret pour l'endpoint privé
+        """
+        self.api_gateway_url = api_gateway_url
+        if not scheduler_secret:
+            raise ValueError(
+                "SCHEDULER_SECRET is required and must be set in environment variables. "
+                "No fallback secret allowed."
+            )
+        self.scheduler_secret = scheduler_secret
+    
+    def run(self) -> None:
+        """
+        Exécute le traitement des emails en attente.
+        
+        Effectue un appel HTTP POST à l'endpoint privé :
+        POST /api/v1/internal/email/process
+        
+        ⚠️ SÉCURITÉ :
+        - Header X-Scheduler-Secret obligatoire (verification côté API)
+        - Timeout court (30s) pour éviter les attaques de ressource
+        - Pas d'exposition d'erreurs sensibles aux logs non-admin
+        """
+        logger.info("📧 Démarrage du job de traitement des emails...")
+        
+        try:
+            endpoint = f"{self.api_gateway_url}/api/v1/internal/email/process"
+            headers = {
+                "X-Scheduler-Secret": self.scheduler_secret,
+                "User-Agent": "TenderAI-Scheduler/1.0",
+            }
+            
+            logger.debug(f"📤 Appel HTTP POST : {endpoint}")
+            logger.debug(f"🔐 Headers : X-Scheduler-Secret={self.scheduler_secret[:10]}***")
+            
+            with httpx.Client(timeout=30.0) as client:
+                response = client.post(
+                    endpoint,
+                    headers=headers,
+                    timeout=30.0
+                )
+                
+                if response.status_code == 200:
+                    logger.info("✅ Traitement des emails complété")
+                    result = response.json()
+                    
+                    # Log le résumé de manière lisible
+                    processed = result.get('processed', 0)
+                    sent = result.get('sent', 0)
+                    failed = result.get('failed', 0)
+                    retried = result.get('retried', 0)
+                    
+                    if processed > 0:
+                        logger.info(
+                            f"📧 EMAIL PROCESSING SUMMARY: {processed} emails traités\n"
+                            f"   • Envoyés: {sent}\n"
+                            f"   • Échecs définitifs: {failed}\n"
+                            f"   • En retry: {retried}"
+                        )
+                    else:
+                        logger.debug("📧 Aucun email à traiter")
+                
+                elif response.status_code == 403:
+                    logger.error(
+                        f"❌ Accès refusé au traitement email (403) : {response.text}\n"
+                        f"   Vérifiez le secret SCHEDULER_SECRET et l'IP du serveur scheduler"
+                    )
+                
+                else:
+                    logger.error(
+                        f"❌ Erreur lors du traitement des emails : "
+                        f"HTTP {response.status_code} - {response.text}"
+                    )
+        
+        except httpx.ConnectError as e:
+            logger.error(f"❌ Impossible de se connecter à l'API Gateway : {e}")
+            logger.info("   Vérifiez API_GATEWAY_URL et que le service est en cours d'exécution")
+            logger.info("⏳ Nouvelle tentative dans 30 secondes")
+        
+        except httpx.TimeoutException as e:
+            logger.error(f"❌ Timeout lors de l'appel email (30s) : {e}")
+            logger.info("⏳ Nouvelle tentative dans 30 secondes")
+        
+        except Exception as e:
+            logger.error(f"❌ Erreur inattendue lors du job : {e}", exc_info=True)
+            logger.info("⏳ Nouvelle tentative dans 30 secondes")
+
+
+def run_email_process_job() -> None:
+    """
+    Wrapper pour APScheduler.
+    
+    À utiliser comme func= dans scheduler.add_job()
+    """
+    job = EmailProcessJob(
         api_gateway_url=settings.API_GATEWAY_URL,
         scheduler_secret=settings.SCHEDULER_SECRET
     )

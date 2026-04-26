@@ -2,12 +2,9 @@
 // Configure le proxy vers le backend FastAPI pour éviter les erreurs CORS en dev.
 // En production, utiliser un reverse proxy Nginx ou Traefik.
 
-const { i18n } = require('./next-i18next.config')
-
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  i18n,
-  reactStrictMode: true,
+  reactStrictMode: false,
 
   async rewrites() {
     const backendUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
